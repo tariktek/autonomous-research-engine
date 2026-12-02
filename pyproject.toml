@@ -17,6 +17,8 @@ dependencies = [
     "anthropic>=0.75",
     "httpx>=0.28",
     "typer>=0.15",
+    "beautifulsoup4>=4.12",
+    "pypdf>=5.1",
 ]
 
 [project.scripts]

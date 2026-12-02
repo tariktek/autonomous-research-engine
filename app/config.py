@@ -26,6 +26,24 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = 8000
     llm_validation_retries: int = 2
 
+    # Search (D2: Tavily behind SearchAdapter; "fake" needs no key and no network)
+    search_provider: Literal["fake", "tavily"] = "fake"
+    tavily_api_key: SecretStr | None = None
+    search_max_results: int = Field(default=5, ge=1, le=10)
+
+    # safe_fetch limits (SEC-04) and retry policy (OR-03)
+    fetch_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
+    fetch_timeout_seconds: float = Field(default=20.0, gt=0)
+    fetch_max_redirects: int = Field(default=3, ge=0, le=10)
+    tool_max_retries: int = Field(default=2, ge=0, le=5)
+    tool_retry_base_seconds: float = Field(default=0.5, ge=0)
+    tool_retry_max_seconds: float = Field(default=10.0, ge=0)
+
+    # Researcher (per sub-task)
+    research_sources_per_task: int = Field(default=3, ge=1, le=10)
+    research_passages_per_source: int = Field(default=4, ge=1, le=20)
+    research_passage_chars: int = Field(default=1200, ge=200, le=2000)
+
     worker_lease_seconds: int = 30
     worker_poll_seconds: float = 1.0
     worker_max_claims: int = Field(default=3, ge=1)

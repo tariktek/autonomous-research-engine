@@ -22,6 +22,7 @@ class RunState(BaseModel):
     status: RunStatus = RunStatus.PLANNING
     plan: ResearchPlan | None = None
     task_status: dict[str, TaskStatus] = Field(default_factory=dict)
+    source_ids: list[UUID] = Field(default_factory=list)
     evidence_ids: list[UUID] = Field(default_factory=list)
     claim_ids: list[UUID] = Field(default_factory=list)
     round: int = 0

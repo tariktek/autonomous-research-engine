@@ -43,7 +43,7 @@ deneyleriyle gösterilir.
 - [x] LangGraph iskeleti: state makinesi + Planner (≤6 alt görev, done criteria) + Supervisor (deterministik geçiş + bütçe kontrolü) — FR-02, OR-04 (temel)
 - [x] Her node sonrası checkpoint; events tablosuna sıralı olay — OR-02, FR-03
 - [x] Structured JSON logging — NFR-03
-- [x] CI: ruff, mypy, pytest (Postgres service), gitleaks, docker build — GitHub'a push edilince doğrulanacak
+- [x] CI: ruff, mypy, pytest (Postgres service), gitleaks, docker build — GitHub Actions'ta yeşil (repo SHA-1 olmalı: `actions/checkout` SHA-256 desteklemiyor)
 - [x] Testler: T-01, T-03, T-10 (kısmi), T-12, UI-02 resume — 57 test, coverage %81
 - [x] (Öne alındı) CLI: `are run / status / cancel / watch`
 
