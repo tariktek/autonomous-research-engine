@@ -132,7 +132,29 @@ async def check_task_results_roundtrip(store: EvidenceStorePort, run_id: UUID) -
     assert loaded["t1"].note == "updated"
 
 
+async def check_t_ev01_upgrade_keeps_old_url_keys(store: EvidenceStorePort, run_id: UUID) -> None:
+    # First attempt: requested X, redirected to Y, then failed.
+    failed, _ = await store.add_source(
+        run_id,
+        make_source(
+            "https://x.test/start",
+            final_url="https://y.test/doc",
+            status=SourceStatus.UNREACHABLE,
+            content_hash=None,
+            extraction_method=None,
+        ),
+    )
+    # Later Y is fetched directly: the record is upgraded and no longer mentions X itself.
+    full, _ = await store.add_source(run_id, make_source("https://y.test/doc"))
+    assert full.id == failed.id
+    again, created = await store.add_source(
+        run_id, make_source("https://x.test/start", content_hash=text_hash("x again"))
+    )
+    assert not created and again.id == failed.id
+
+
 CHECKS: list[Check] = [
+    check_t_ev01_upgrade_keeps_old_url_keys,
     check_t_ev01_same_normalized_url_dedups,
     check_t_ev01_canonical_or_final_url_dedups,
     check_t_ev01_same_content_hash_dedups,

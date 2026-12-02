@@ -16,11 +16,13 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agents.researcher import ResearchDeps
 from app.config import Settings, get_settings
 from app.db import repository as repo
 from app.db.models import Run
 from app.db.session import make_engine, make_sessionmaker
 from app.graph.builder import GraphDeps, run_graph
+from app.graph.evidence_store import EvidenceStorePort
 from app.graph.store import LeaseLost, RunStorePort
 from app.llm.base import LLMAdapter
 from app.llm.factory import build_llm
@@ -28,11 +30,32 @@ from app.logging import configure_logging
 from app.schemas.common import RunStatus
 from app.schemas.runs import RunLimits
 from app.schemas.state import RunState
+from app.services.evidence_store import PgEvidenceStore
 from app.services.run_store import PgRunStore
+from app.tools.factory import build_extractor, build_fetcher, build_search
+from app.tools.ports import Extractor, Fetcher, SearchAdapter
 
 log = logging.getLogger("worker")
 
 StoreFactory = Callable[[async_sessionmaker[AsyncSession], str], RunStorePort]
+EvidenceFactory = Callable[[async_sessionmaker[AsyncSession], str], EvidenceStorePort]
+
+
+@dataclass(frozen=True)
+class ResearchTools:
+    """Search + fetch + extract for the Researcher. None on the Worker keeps the stub."""
+
+    search: SearchAdapter
+    fetcher: Fetcher
+    extractor: Extractor
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "ResearchTools":
+        return cls(
+            search=build_search(settings),
+            fetcher=build_fetcher(settings),
+            extractor=build_extractor(settings),
+        )
 
 
 @dataclass
@@ -42,6 +65,8 @@ class Worker:
     settings: Settings
     worker_id: str
     store_factory: StoreFactory = field(default=PgRunStore)
+    tools: ResearchTools | None = None
+    evidence_factory: EvidenceFactory = field(default=PgEvidenceStore)
 
     async def run_forever(self, stop: asyncio.Event) -> None:
         log.info("worker started", extra={"worker_id": self.worker_id})
@@ -87,7 +112,10 @@ class Worker:
             else:
                 await store.emit(run.id, "run_resumed", {"status": state.status.value})
             deps = GraphDeps(
-                llm=self.llm, store=store, validation_retries=self.settings.llm_validation_retries
+                llm=self.llm,
+                store=store,
+                validation_retries=self.settings.llm_validation_retries,
+                research=self._research_deps(),
             )
             final = await run_graph(deps, state)
             log.info("run finished", extra=extra | {"status": final.status.value})
@@ -102,6 +130,17 @@ class Worker:
             renewer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await renewer
+
+    def _research_deps(self) -> ResearchDeps | None:
+        if self.tools is None:
+            return None
+        return ResearchDeps.from_settings(
+            self.settings,
+            search=self.tools.search,
+            fetcher=self.tools.fetcher,
+            extractor=self.tools.extractor,
+            evidence=self.evidence_factory(self.sessionmaker, self.worker_id),
+        )
 
     async def _load_state(self, run: Run) -> RunState:
         async with self.sessionmaker() as s:
@@ -143,6 +182,7 @@ async def main() -> None:
         sessionmaker=make_sessionmaker(engine),
         llm=build_llm(settings),
         settings=settings,
+        tools=ResearchTools.from_settings(settings),
         worker_id=f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}",
     )
     stop = asyncio.Event()

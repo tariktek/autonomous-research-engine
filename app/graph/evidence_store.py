@@ -64,6 +64,7 @@ class InMemoryEvidenceStore:
     evidence: dict[UUID, EvidenceRecord] = field(default_factory=dict)
     task_results: dict[tuple[UUID, str], TaskResearchResult] = field(default_factory=dict)
     lost: set[UUID] = field(default_factory=set)
+    url_keys: dict[UUID, set[str]] = field(default_factory=dict)
 
     def _fence(self, run_id: UUID) -> None:
         if run_id in self.lost:
@@ -75,7 +76,7 @@ class InMemoryEvidenceStore:
         for rec in self.sources.values():
             if rec.run_id != run_id:
                 continue
-            same_url = bool(keys & source_keys(rec))
+            same_url = bool(keys & self.url_keys[rec.id])
             same_content = source.content_hash is not None and (
                 source.content_hash == rec.content_hash
             )
@@ -89,6 +90,8 @@ class InMemoryEvidenceStore:
                     normalized_url=rec.normalized_url,
                 )
                 self.sources[rec.id] = upgraded
+                # Keep the old keys too, so the original URL still dedups onto this record.
+                self.url_keys[rec.id] |= keys
                 return upgraded, False
             return rec, False
         rec = SourceRecord(
@@ -98,6 +101,7 @@ class InMemoryEvidenceStore:
             normalized_url=normalize_url(source.url),
         )
         self.sources[rec.id] = rec
+        self.url_keys[rec.id] = keys | {rec.normalized_url}
         return rec, True
 
     async def add_passages(

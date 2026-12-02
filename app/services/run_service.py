@@ -1,5 +1,7 @@
 """Run use-cases behind the REST API (FR-01, FR-03, FR-05, OR-05)."""
 
+import base64
+import binascii
 import hashlib
 import json
 from collections import Counter
@@ -12,6 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.db import repository as repo
 from app.db.models import Idempotency, Run
 from app.schemas.common import RunStatus, Usage
+from app.schemas.evidence import (
+    EvidenceOut,
+    EvidencePage,
+    ExtractionMethod,
+    SourceKind,
+    SourceOut,
+    SourceStatus,
+)
 from app.schemas.runs import (
     EventOut,
     EventPage,
@@ -29,6 +39,33 @@ class NotFound(Exception):
 
 class IdempotencyConflict(Exception):
     pass
+
+
+class InvalidCursor(ValueError):
+    pass
+
+
+_CURSOR_PREFIX = "ev1:"
+_BIGINT_MAX = 2**63 - 1
+
+
+def encode_cursor(ordinal: int) -> str:
+    """Opaque pagination cursor for the evidence list (keyset on evidence.ordinal)."""
+    return base64.urlsafe_b64encode(f"{_CURSOR_PREFIX}{ordinal}".encode()).decode().rstrip("=")
+
+
+def decode_cursor(cursor: str) -> int:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("ascii")
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise InvalidCursor(cursor) from exc
+    digits = raw.removeprefix(_CURSOR_PREFIX)
+    if not raw.startswith(_CURSOR_PREFIX) or not digits.isdigit() or len(digits) > 19:
+        raise InvalidCursor(cursor)
+    value = int(digits)
+    if value > _BIGINT_MAX:  # would overflow the BIGINT bind parameter → 500 instead of 422
+        raise InvalidCursor(cursor)
+    return value
 
 
 def request_hash(body: RunCreate) -> str:
@@ -158,4 +195,50 @@ class RunService:
             events=events,
             next_after=events[-1].seq if events else after,
             terminal=RunStatus(run.status).is_terminal,
+        )
+
+    async def evidence(
+        self,
+        owner_id: str,
+        run_id: UUID,
+        cursor: str | None,
+        limit: int,
+        task_key: str | None = None,
+    ) -> EvidencePage:
+        """Paginated evidence of a run, each item with its source (SRS §07, EV-02)."""
+        after = decode_cursor(cursor) if cursor else 0
+        async with self._sm() as s:
+            if await repo.get_owned_run(s, owner_id, run_id) is None:
+                raise NotFound(str(run_id))
+            rows = await repo.list_evidence_page(s, run_id, after, limit + 1, task_key)
+        more = len(rows) > limit
+        rows = rows[:limit]
+        items = [
+            EvidenceOut(
+                id=ev.id,
+                task_key=ev.task_key,
+                passage=ev.passage,
+                locator=ev.locator,
+                passage_hash=ev.passage_hash,
+                extraction_method=ExtractionMethod(ev.extraction_method),
+                retrieved_at=ev.retrieved_at,
+                source=SourceOut(
+                    id=src.id,
+                    url=src.url,
+                    final_url=src.final_url,
+                    title=src.title,
+                    status=SourceStatus(src.status),
+                    kind=SourceKind(src.kind),
+                    trust_reason=src.trust_reason,
+                    published_at=src.published_at,
+                    date_reason=src.date_reason,
+                    retrieved_at=src.retrieved_at,
+                ),
+            )
+            for ev, src in rows
+        ]
+        return EvidencePage(
+            run_id=run_id,
+            items=items,
+            next_cursor=encode_cursor(rows[-1][0].ordinal) if more else None,
         )

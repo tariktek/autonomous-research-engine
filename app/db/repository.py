@@ -5,13 +5,17 @@ from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Checkpoint, Event, Idempotency, Run, Task
+from app.db.models import Checkpoint, Event, Evidence, Idempotency, Run, Source, Task
 from app.schemas.common import ACTIVE_STATUSES, RunStatus
 
 ACTIVE = [s.value for s in ACTIVE_STATUSES]
+
+# Namespace for per-run advisory locks taken by the evidence store (two-int form:
+# pg_advisory_xact_lock(namespace, hashtext(run_id))).
+EVIDENCE_LOCK_NAMESPACE = 4501
 
 
 async def append_event(
@@ -163,3 +167,67 @@ async def latest_checkpoint(session: AsyncSession, run_id: uuid.UUID) -> Checkpo
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+# ------------------------------------------------------------------ evidence (EV-01, EV-02)
+
+
+async def hold_lease(session: AsyncSession, run_id: uuid.UUID, worker_id: str) -> bool:
+    """Lease fence for writes: True if `worker_id` owns the run. The row is locked FOR SHARE
+    until the transaction ends, so the lease cannot change hands before our writes commit
+    (claim/renew/commit updates of the run row wait for us)."""
+    row = (
+        await session.execute(
+            select(Run.id)
+            .where(Run.id == run_id, Run.lease_owner == worker_id)
+            .with_for_update(read=True)
+        )
+    ).scalar_one_or_none()
+    return row is not None
+
+
+async def lock_run_evidence(session: AsyncSession, run_id: uuid.UUID) -> None:
+    """Serialize evidence-store writes of one run until the transaction ends. Makes
+    find-then-insert source dedup race-free and keeps `evidence.ordinal` commit order equal to
+    allocation order within a run (no gaps for keyset pagination readers)."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, hashtext(:rid))"),
+        {"ns": EVIDENCE_LOCK_NAMESPACE, "rid": str(run_id)},
+    )
+
+
+async def find_duplicate_source(
+    session: AsyncSession, run_id: uuid.UUID, url_keys: list[str], content_hash: str | None
+) -> Source | None:
+    """Oldest source of the run sharing any normalized URL key or the content hash."""
+    match = Source.url_keys.overlap(url_keys)
+    if content_hash is not None:
+        match = or_(match, Source.content_hash == content_hash)
+    return (
+        await session.execute(
+            select(Source)
+            .where(Source.run_id == run_id, match)
+            .order_by(Source.created_at, Source.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def list_evidence_page(
+    session: AsyncSession,
+    run_id: uuid.UUID,
+    after_ordinal: int,
+    limit: int,
+    task_key: str | None = None,
+) -> Sequence[tuple[Evidence, Source]]:
+    """Keyset page of a run's evidence with its source, ordered by `ordinal`."""
+    stmt = (
+        select(Evidence, Source)
+        .join(Source, Source.id == Evidence.source_id)
+        .where(Evidence.run_id == run_id, Evidence.ordinal > after_ordinal)
+        .order_by(Evidence.ordinal)
+        .limit(limit)
+    )
+    if task_key is not None:
+        stmt = stmt.where(Evidence.task_key == task_key)
+    return [(e, src) for e, src in await session.execute(stmt)]

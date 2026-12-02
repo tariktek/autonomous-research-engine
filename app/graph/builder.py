@@ -15,6 +15,8 @@ from typing import Any, Protocol
 from langgraph.graph import START, StateGraph
 
 from app.agents.planner import run_planner
+from app.agents.researcher import ResearchDeps
+from app.graph.research_node import run_researcher
 from app.graph.store import EventSpec, RunStorePort
 from app.graph.supervisor import END, NODE_FOR_STATUS, budget_stop_reason, route
 from app.llm.base import LLMAdapter
@@ -22,6 +24,8 @@ from app.schemas.common import RunStatus, TaskStatus
 from app.schemas.state import RunState
 
 log = logging.getLogger(__name__)
+
+__all__ = ["GraphDeps", "ResearchDeps", "build_graph", "run_graph"]
 
 
 class NodeFn(Protocol):
@@ -33,12 +37,14 @@ class GraphDeps:
     llm: LLMAdapter
     store: RunStorePort
     validation_retries: int = 2
+    # None keeps the Sprint 1 researcher stub (no search/fetch wired yet).
+    research: ResearchDeps | None = None
 
 
 def build_graph(deps: GraphDeps) -> Any:
     nodes: dict[str, NodeFn] = {
         "planner": _planner(deps),
-        "researcher": _researcher_stub,
+        "researcher": _researcher(deps),
         "verifier": _verifier_stub,
         "writer": _writer_stub,
     }
@@ -120,7 +126,18 @@ def _planner(deps: GraphDeps) -> NodeFn:
     return planner
 
 
-# --- Sprint 1 stubs: replaced in Sprint 2 (researcher) and Sprint 3 (verifier, writer). ---
+def _researcher(deps: GraphDeps) -> NodeFn:
+    research = deps.research
+    if research is None:
+        return _researcher_stub
+
+    async def researcher(state: RunState) -> dict[str, Any]:
+        return await run_researcher(state, research, deps.store)
+
+    return researcher
+
+
+# --- Stubs: researcher stub is used only without research deps; verifier/writer → Sprint 3. ---
 
 
 async def _researcher_stub(state: RunState) -> dict[str, Any]:
@@ -135,5 +152,9 @@ async def _verifier_stub(state: RunState) -> dict[str, Any]:
 
 
 async def _writer_stub(state: RunState) -> dict[str, Any]:
-    # Without evidence no claim can be supported, so the honest outcome is PARTIAL.
-    return {"status": RunStatus.PARTIAL, "partial_reason": "research stage not implemented yet"}
+    # Without verified claims no report can be published, so the honest outcome is PARTIAL.
+    if state.evidence_ids:
+        reason = "verification and writing not implemented yet"
+    else:
+        reason = "research stage not implemented yet"
+    return {"status": RunStatus.PARTIAL, "partial_reason": reason}

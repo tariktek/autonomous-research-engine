@@ -24,6 +24,9 @@ CONTEXT_KEYS = (
     "status",
     "worker_id",
     "error_code",
+    "what",
+    "attempt",
+    "delay",
 )
 
 

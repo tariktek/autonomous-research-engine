@@ -54,16 +54,29 @@ CLI ile doğrulandı. DB host portu 5433 (5432 başka bir projede kullanımda).
 
 **Çıkış koşulu:** Gerçek kaynak ve passage kayıtları oluşur.
 
-- [ ] `SearchAdapter` + gerçek provider + fake
-- [ ] `safe_fetch`: SSRF koruması, redirect başına IP doğrulama, DNS rebinding, 10 MB / 20 sn / 3 redirect — SEC-01, SEC-04
-- [ ] HTML/PDF metin çıkarma + passage bölme (passage ID, URL, locator, hash, alıntı) — EV-02
-- [ ] `sources` / `evidence` tabloları; URL normalize + canonical/content hash dedup — EV-01
-- [ ] Kaynak kalitesi + tarih uygunluğu (trust_reason, birincil kaynak) — EV-03
-- [ ] Researcher ajanı (search + fetch, rapor yazmaz)
-- [ ] Bounded concurrency (varsayılan 3), sonuçları task ID ile merge — OR-01
-- [ ] Retry politikası (timeout/429/5xx, max 2, jitter, Retry-After) — OR-03
-- [ ] `GET /v1/runs/{id}/evidence` (sayfalı)
-- [ ] Testler: T-02, T-04, T-08
+- [x] `SearchAdapter` + Tavily + fake (Tavily istek/yanıt şekli live testle henüz doğrulanmadı — anahtar yok)
+- [x] `safe_fetch`: SSRF koruması, redirect başına IP doğrulama, DNS rebinding (IP pinning + SNI), 10 MB / 20 sn / 3 redirect, içerik tipi allow-list — SEC-01, SEC-04
+- [x] HTML/PDF metin çıkarma + passage bölme (passage ID, URL, locator, hash, alıntı); gizli elementler temizlenir — EV-02
+- [x] `sources` / `evidence` tabloları (migration 0002); URL normalize + canonical/final URL + content hash dedup — EV-01
+- [x] Kaynak kalitesi + tarih uygunluğu (kind, trust_reason, date_reason; eksik tarih "unknown") — EV-03
+- [x] Researcher ajanı (search + fetch, LLM yok; BM25 ile pasaj seçimi; snippet-only / blocked kaynaklar işaretli)
+- [x] Bounded concurrency (varsayılan 3, depends_on sırası), sonuçları task ID ile merge; task sonucu kalıcı → resume'da tekrar çalışmaz — OR-01, OR-02
+- [x] Tool çağrısı bütçesi + araştırma sırasında iptal/süre kontrolü (her çağrı öncesi) — OR-04 (kısmi), FR-05
+- [x] Retry politikası (timeout/429/5xx, max 2, jitter, Retry-After) — OR-03
+- [x] `GET /v1/runs/{id}/evidence` (keyset sayfalı, sahiplik 404)
+- [x] Testler: T-02, T-04, T-08 + evidence store sözleşme testleri + Postgres uçtan uca — 554 test, coverage %91
+- [x] Güvenlik incelemesi (security-reviewer) + düzeltmeler: sıkıştırılmış gövde reddi, https→http redirect reddi,
+  metin çıkarma ayrı süreçte + zaman/bellek sınırı + pypdf limitleri + doğrusal HTML yürüyüşü, canonical
+  zehirlenmesine karşı aynı-site kuralı + içerik hash uyuşmazlığında pasaj eklenmez, PDF tek başına "birincil"
+  değil, hata mesajlarında sunucu/sayfa metni yok, int64 cursor sınırı
+
+**Sprint 2 notları:** Uçtan uca `docker compose up` + CLI ile doğrulandı (fake search/fetch: 3 görev, 13 tool çağrısı,
+kanıtlar API'de). Researcher LLM kullanmaz (SRS araç izinleri). Pasaj seçimi ~1200 karakterlik pasaj düzeyinde.
+Açık: robots.txt kontrolü yok; Tavily live test; Sprint 3 yeniden araştırma turu için görev anahtarı/sonuç geçersiz
+kılma gerekir (şu an tamamlanmış görevler atlanır). Bilinen sınırlar: CSS ile gizlenmiş metin (opacity:0, sr-only,
+ekran dışı) çıkarmada kalır → Sprint 3'te kanıt "temiz" varsayılmaz; Windows'ta extractor için bellek sınırı yok
+(yalnız timeout); public suffix listesi yok (a.github.io ve b.github.io aynı site sayılır, içerik hash kontrolü
+yanlış atfı yine engeller); iki fetch arasında içeriği değişen sayfanın ikinci kopyasının pasajları atılır.
 
 ## Sprint 3 — Verification & Writing
 
@@ -80,6 +93,13 @@ CLI ile doğrulandı. DB host portu 5433 (5432 başka bir projede kullanımda).
 - [ ] `GET /v1/runs/{id}/report` (hazır değilse 409), `GET /v1/runs/{id}/events` (SSE + Last-Event-ID) — UI-02
 - [ ] CLI: başlat, olay akışını izle, iptal, raporu indir — UI-01, UI-04
 - [ ] Testler: T-05, T-06, T-07, T-11, T-12, T-13
+- [ ] SEC-02 (Sprint 2 güvenlik incelemesinden): kanıt pasajları, başlıklar, snippet'ler ve hata/not metinleri
+  LLM'e run başına rastgele nonce'lu sınırlayıcılar içinde verilir (içerideki benzer sınırlayıcılar escape edilir);
+  sistem prompt'u bunların veri olduğunu söyler. Verifier/Writer yalnız yapılandırılmış çıktı üretir; her atıf aynı
+  run'daki evidence id'sine kodla eşlenir. Markdown/HTML'de başlık ve URL'ler escape edilir. Snippet-only kanıt
+  sağlayıcı metni sayılır, kesin iddiayı tek başına desteklemez.
+- [ ] Yeniden araştırma turu: tamamlanmış görev sonuçlarını geçersiz kılma veya yeni görev anahtarı (şu an resume
+  için tamamlanan görevler atlanıyor)
 
 ## Sprint 4 — Evaluation & sertleştirme
 

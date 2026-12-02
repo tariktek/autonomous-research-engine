@@ -2,9 +2,12 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, status
+from fastapi.exceptions import RequestValidationError
 
 from app.api.deps import OwnerId, Service
+from app.schemas.evidence import EvidencePage
 from app.schemas.runs import EventPage, RunAccepted, RunCreate, RunDetail
+from app.services.run_service import InvalidCursor
 
 router = APIRouter(prefix="/v1/runs", tags=["runs"])
 
@@ -42,3 +45,22 @@ async def list_events(
     An SSE variant arrives in Sprint 3."""
     start = last_event_id if last_event_id is not None else after
     return await service.events(owner_id, run_id, start, limit)
+
+
+@router.get("/{run_id}/evidence", response_model=EvidencePage)
+async def list_evidence(
+    run_id: UUID,
+    owner_id: OwnerId,
+    service: Service,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
+    task_key: Annotated[str | None, Query(min_length=1, max_length=16)] = None,
+) -> EvidencePage:
+    """Collected evidence passages with their sources, oldest first (SRS §07, EV-02).
+    Pass `next_cursor` back as `cursor` for the next page; it is None on the last page."""
+    try:
+        return await service.evidence(owner_id, run_id, cursor, limit, task_key)
+    except InvalidCursor:
+        raise RequestValidationError(
+            [{"loc": ("query", "cursor"), "msg": "invalid cursor", "type": "value_error"}]
+        ) from None

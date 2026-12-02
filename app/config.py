@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     research_passages_per_source: int = Field(default=4, ge=1, le=20)
     research_passage_chars: int = Field(default=1200, ge=200, le=2000)
 
+    # Text extraction of fetched documents (SEC-04): separate worker processes with a hard
+    # wall-clock timeout; on POSIX also an address-space limit per worker.
+    extract_isolation: bool = True
+    extract_timeout_seconds: float = Field(default=15.0, gt=0, le=300)
+    extract_max_memory_mb: int = Field(default=512, ge=128)
+    extract_workers: int = Field(default=2, ge=1, le=8)
+
     worker_lease_seconds: int = 30
     worker_poll_seconds: float = 1.0
     worker_max_claims: int = Field(default=3, ge=1)
