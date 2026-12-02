@@ -1,0 +1,139 @@
+"""LangGraph wiring (SRS §04).
+
+Every node is wrapped by `_guarded`, which (1) checks lease and cancel, (2) applies the budget
+guard, (3) runs the node, and (4) commits state + checkpoint + events atomically. Routing after
+every node goes through the Supervisor's `route`, so a resumed run re-enters at the node that
+matches its last committed status and never re-runs a completed step (OR-02).
+"""
+
+import logging
+from collections.abc import Hashable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+from langgraph.graph import START, StateGraph
+
+from app.agents.planner import run_planner
+from app.graph.store import EventSpec, RunStorePort
+from app.graph.supervisor import END, NODE_FOR_STATUS, budget_stop_reason, route
+from app.llm.base import LLMAdapter
+from app.schemas.common import RunStatus, TaskStatus
+from app.schemas.state import RunState
+
+log = logging.getLogger(__name__)
+
+
+class NodeFn(Protocol):
+    async def __call__(self, state: RunState) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class GraphDeps:
+    llm: LLMAdapter
+    store: RunStorePort
+    validation_retries: int = 2
+
+
+def build_graph(deps: GraphDeps) -> Any:
+    nodes: dict[str, NodeFn] = {
+        "planner": _planner(deps),
+        "researcher": _researcher_stub,
+        "verifier": _verifier_stub,
+        "writer": _writer_stub,
+    }
+    graph = StateGraph(RunState)
+    for name, fn in nodes.items():
+        graph.add_node(name, _guarded(name, fn, deps.store))
+    targets: dict[Hashable, str] = {END: END}
+    targets.update({n: n for n in NODE_FOR_STATUS.values()})
+    graph.add_conditional_edges(START, route, targets)
+    for name in nodes:
+        graph.add_conditional_edges(name, route, targets)
+    return graph.compile()
+
+
+async def run_graph(deps: GraphDeps, state: RunState) -> RunState:
+    if state.started_at is None:
+        state = state.model_copy(update={"started_at": datetime.now(UTC)})
+    result = await build_graph(deps).ainvoke(state, {"recursion_limit": 50})
+    return result if isinstance(result, RunState) else RunState.model_validate(result)
+
+
+def _guarded(name: str, fn: NodeFn, store: RunStorePort) -> NodeFn:
+    async def node(state: RunState) -> dict[str, Any]:
+        control = await store.check_control(state.run_id)  # raises LeaseLost
+        if control.cancel_requested:
+            delta: dict[str, Any] = {"status": RunStatus.CANCELLED}
+            events: list[EventSpec] = [("run_cancelled", {"at_node": name})]
+        elif (reason := budget_stop_reason(state)) is not None:
+            # TODO(Sprint 3): route to the writer for a partial report from collected evidence.
+            delta = {"status": RunStatus.PARTIAL, "partial_reason": reason}
+            events = [("budget_exhausted", {"at_node": name, "reason": reason})]
+        else:
+            await store.emit(state.run_id, "node_started", {"node": name})
+            delta = await fn(state)
+            events = [("node_completed", {"node": name})]
+
+        new_state = state.model_copy(update=delta)
+        if new_state.status != state.status:
+            events.append(
+                ("status_changed", {"from": state.status.value, "to": new_state.status.value})
+            )
+        if new_state.status.is_terminal:
+            events.append(_terminal_event(new_state))
+        await store.commit_node(state.run_id, name, new_state, events)
+        log.info(
+            "node committed",
+            extra={"run_id": state.run_id, "node": name, "status": new_state.status.value},
+        )
+        return delta
+
+    return node
+
+
+def _terminal_event(state: RunState) -> EventSpec:
+    return (
+        "run_finished",
+        {"status": state.status.value, "partial_reason": state.partial_reason},
+    )
+
+
+def _planner(deps: GraphDeps) -> NodeFn:
+    async def planner(state: RunState) -> dict[str, Any]:
+        result = await run_planner(deps.llm, state, retries=deps.validation_retries)
+        usage = state.usage + result.usage
+        if result.status == "error" or result.output is None:
+            return {
+                "status": RunStatus.FAILED,
+                "usage": usage,
+                "errors": [*state.errors, *result.errors],
+            }
+        plan = result.output
+        return {
+            "status": RunStatus.RESEARCHING,
+            "plan": plan,
+            "task_status": {t.id: TaskStatus.PENDING for t in plan.subtasks},
+            "usage": usage,
+        }
+
+    return planner
+
+
+# --- Sprint 1 stubs: replaced in Sprint 2 (researcher) and Sprint 3 (verifier, writer). ---
+
+
+async def _researcher_stub(state: RunState) -> dict[str, Any]:
+    return {
+        "status": RunStatus.VERIFYING,
+        "task_status": {k: TaskStatus.SKIPPED for k in state.task_status},
+    }
+
+
+async def _verifier_stub(state: RunState) -> dict[str, Any]:
+    return {"status": RunStatus.WRITING}
+
+
+async def _writer_stub(state: RunState) -> dict[str, Any]:
+    # Without evidence no claim can be supported, so the honest outcome is PARTIAL.
+    return {"status": RunStatus.PARTIAL, "partial_reason": "research stage not implemented yet"}
