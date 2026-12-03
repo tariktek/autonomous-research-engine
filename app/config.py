@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     research_passages_per_source: int = Field(default=4, ge=1, le=20)
     research_passage_chars: int = Field(default=1200, ge=200, le=2000)
 
+    # Verification and writing (Sprint 3). Output caps are also what the LLM budget reserves.
+    claims_max_output_tokens: int = Field(default=1500, ge=200, le=8000)
+    verifier_max_output_tokens: int = Field(default=1500, ge=200, le=8000)
+    writer_max_output_tokens: int = Field(default=3000, ge=500, le=16000)
+    analysis_passages_per_task: int = Field(default=8, ge=1, le=30)
+    analysis_max_claims_per_task: int = Field(default=6, ge=1, le=20)
+
     # Text extraction of fetched documents (SEC-04): separate worker processes with a hard
     # wall-clock timeout; on POSIX also an address-space limit per worker.
     extract_isolation: bool = True

@@ -61,6 +61,13 @@ def _extract_topic(prompt: str) -> str:
 DEFAULTS: dict[str, DefaultFn] = {"planner": _default_plan}
 
 
+def register_default(purpose: str, fn: DefaultFn) -> None:
+    """Agents register a deterministic offline answer for their purpose (claims, verifier,
+    writer ...) so the fake-provider demo runs end to end. The generator gets (system, prompt)
+    and returns a dict for the requested output type."""
+    DEFAULTS[purpose] = fn
+
+
 class FakeProvider:
     provider = "fake"
     model = "fake-model"

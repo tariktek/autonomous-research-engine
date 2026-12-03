@@ -153,6 +153,7 @@ class TaskResearchResult(BaseModel):
     researcher node does not redo finished tasks (OR-02)."""
 
     task_key: str
+    round: int = Field(default=0, ge=0)  # research round that produced it (see RunState.round)
     status: Literal["DONE", "FAILED"]
     queries: list[str] = Field(default_factory=list)
     source_ids: list[UUID] = Field(default_factory=list)

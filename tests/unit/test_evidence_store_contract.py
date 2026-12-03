@@ -153,7 +153,34 @@ async def check_t_ev01_upgrade_keeps_old_url_keys(store: EvidenceStorePort, run_
     assert not created and again.id == failed.id
 
 
+async def check_task_results_are_kept_per_round(store: EvidenceStorePort, run_id: UUID) -> None:
+    await store.save_task_result(run_id, TaskResearchResult(task_key="t1", status="DONE"))
+    await store.save_task_result(run_id, TaskResearchResult(task_key="t2", status="DONE"))
+    await store.save_task_result(
+        run_id, TaskResearchResult(task_key="t1", round=1, status="DONE", note="follow-up")
+    )
+    assert set(await store.load_task_results(run_id)) == {"t1", "t2"}
+    assert (await store.load_task_results(run_id))["t1"].note is None
+    round1 = await store.load_task_results(run_id, round=1)
+    assert set(round1) == {"t1"} and round1["t1"].note == "follow-up"
+    latest = await store.load_task_results(run_id, round=None)
+    assert latest["t1"].round == 1 and latest["t2"].round == 0
+    every = await store.task_results_all_rounds(run_id)
+    assert [r.round for r in every["t1"]] == [0, 1]
+    assert [r.round for r in every["t2"]] == [0]
+
+
+async def check_get_sources_in_requested_order(store: EvidenceStorePort, run_id: UUID) -> None:
+    a, _ = await store.add_source(run_id, make_source("https://a.test/1"))
+    b, _ = await store.add_source(run_id, make_source("https://b.test/2"))
+    rows = await store.get_sources(run_id, [b.id, uuid.uuid4(), a.id])
+    assert [r.id for r in rows] == [b.id, a.id]
+    assert rows[1].url == "https://a.test/1"
+
+
 CHECKS: list[Check] = [
+    check_get_sources_in_requested_order,
+    check_task_results_are_kept_per_round,
     check_t_ev01_upgrade_keeps_old_url_keys,
     check_t_ev01_same_normalized_url_dedups,
     check_t_ev01_canonical_or_final_url_dedups,

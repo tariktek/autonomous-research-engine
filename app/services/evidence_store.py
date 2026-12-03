@@ -213,7 +213,13 @@ class PgEvidenceStore:
                 )
             )
 
-    async def load_task_results(self, run_id: UUID) -> dict[str, TaskResearchResult]:
+    async def load_task_results(
+        self, run_id: UUID, round: int | None = 0
+    ) -> dict[str, TaskResearchResult]:
+        # TODO(Sprint 3 backend): per-round storage (task_results table). Until then only
+        # round 0 lives in tasks.result_json.
+        if round not in (0, None):
+            return {}
         async with self._sm() as s:
             rows = (
                 await s.execute(
@@ -227,6 +233,22 @@ class PgEvidenceStore:
                 for key, data in rows
                 if data is not None  # a JSON 'null' is "no result" too
             }
+
+    async def task_results_all_rounds(self, run_id: UUID) -> dict[str, list[TaskResearchResult]]:
+        # TODO(Sprint 3 backend): read every round from the task_results table.
+        return {k: [v] for k, v in (await self.load_task_results(run_id)).items()}
+
+    async def get_sources(self, run_id: UUID, ids: list[UUID]) -> list[SourceRecord]:
+        if not ids:
+            return []
+        async with self._sm() as s:
+            rows = (
+                (await s.execute(select(Source).where(Source.run_id == run_id, Source.id.in_(ids))))
+                .scalars()
+                .all()
+            )
+        by_id = {r.id: r for r in rows}
+        return [source_record(by_id[i]) for i in ids if i in by_id]
 
     async def get_evidence(self, run_id: UUID, ids: list[UUID]) -> list[EvidenceRecord]:
         if not ids:

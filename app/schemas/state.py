@@ -25,7 +25,10 @@ class RunState(BaseModel):
     source_ids: list[UUID] = Field(default_factory=list)
     evidence_ids: list[UUID] = Field(default_factory=list)
     claim_ids: list[UUID] = Field(default_factory=list)
-    round: int = 0
+    round: int = 0  # research round: 0 = plan queries, 1..max_research_rounds = follow-ups
+    # Set by the verifier when it sends work back (VERIFYING → RESEARCHING): sub-task id →
+    # follow-up search queries for the next round. Empty on round 0.
+    research_targets: dict[str, list[str]] = Field(default_factory=dict)
     usage: Usage = Field(default_factory=Usage)
     errors: list[ErrorInfo] = Field(default_factory=list)
     report_id: UUID | None = None

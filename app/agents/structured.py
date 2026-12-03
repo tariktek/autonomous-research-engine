@@ -9,8 +9,11 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ValidationError
 
+from app.graph.llm_budget import BudgetExhausted, LLMBudget, estimate_tokens
 from app.llm.base import LLMAdapter, LLMError, LLMOutputInvalid
 from app.schemas.common import Usage
+
+DEFAULT_MAX_OUTPUT_TOKENS = 2000
 
 
 @dataclass
@@ -29,21 +32,41 @@ async def call_structured[T: BaseModel, R](
     purpose: str,
     validate: Callable[[T], R],
     retries: int,
+    budget: LLMBudget | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[R, Usage, int]:
-    """Return (validated result, total usage, attempts) or raise StructuredCallError."""
+    """Return (validated result, total usage, attempts) or raise StructuredCallError.
+
+    With `budget`, every attempt first reserves its worst case (estimated input + `max_tokens`
+    output); a refused reservation raises StructuredCallError(BudgetExhausted) without calling
+    the model (OR-04). Usage of every attempt is settled into the budget.
+    """
     usage = Usage()
     feedback = ""
     last_error: LLMError | None = None
     for attempt in range(1, retries + 2):
+        full_prompt = prompt + feedback
+        reservation = None
+        if budget is not None:
+            reservation = await budget.reserve(
+                input_tokens=estimate_tokens(system, full_prompt),
+                max_output_tokens=max_tokens or DEFAULT_MAX_OUTPUT_TOKENS,
+            )
+            if reservation is None:
+                exhausted = BudgetExhausted(budget.exhausted_reason or "budget exhausted")
+                raise StructuredCallError(exhausted, usage, attempt - 1)
         try:
             result = await llm.generate_structured(
                 system=system,
-                prompt=prompt + feedback,
+                prompt=full_prompt,
                 output_type=output_type,
                 purpose=purpose,
+                max_tokens=max_tokens,
             )
         except LLMOutputInvalid as exc:
             usage = usage + exc.usage
+            if budget is not None and reservation is not None:
+                await budget.settle(reservation, exc.usage)
             last_error = exc
             feedback = _feedback(exc.message)
             continue
@@ -51,9 +74,13 @@ async def call_structured[T: BaseModel, R](
             # Transient errors were already retried by the provider; refusals and permanent
             # errors are not worth repeating here.
             usage = usage + exc.usage
+            if budget is not None and reservation is not None:
+                await budget.settle(reservation, exc.usage)
             raise StructuredCallError(exc, usage, attempt) from exc
 
         usage = usage + result.usage
+        if budget is not None and reservation is not None:
+            await budget.settle(reservation, result.usage)
         try:
             return validate(result.output), usage, attempt
         except (ValueError, ValidationError) as exc:

@@ -8,7 +8,6 @@ matches its last committed status and never re-runs a completed step (OR-02).
 
 import logging
 from collections.abc import Hashable
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -16,37 +15,30 @@ from langgraph.graph import START, StateGraph
 
 from app.agents.planner import run_planner
 from app.agents.researcher import ResearchDeps
+from app.graph.deps import AnalysisConfig, GraphDeps
 from app.graph.research_node import run_researcher
 from app.graph.store import EventSpec, RunStorePort
 from app.graph.supervisor import END, NODE_FOR_STATUS, budget_stop_reason, route
-from app.llm.base import LLMAdapter
+from app.graph.verify_node import run_verifier
+from app.graph.write_node import run_writer
 from app.schemas.common import RunStatus, TaskStatus
 from app.schemas.state import RunState
 
 log = logging.getLogger(__name__)
 
-__all__ = ["GraphDeps", "ResearchDeps", "build_graph", "run_graph"]
+__all__ = ["AnalysisConfig", "GraphDeps", "ResearchDeps", "build_graph", "run_graph"]
 
 
 class NodeFn(Protocol):
     async def __call__(self, state: RunState) -> dict[str, Any]: ...
 
 
-@dataclass(frozen=True)
-class GraphDeps:
-    llm: LLMAdapter
-    store: RunStorePort
-    validation_retries: int = 2
-    # None keeps the Sprint 1 researcher stub (no search/fetch wired yet).
-    research: ResearchDeps | None = None
-
-
 def build_graph(deps: GraphDeps) -> Any:
     nodes: dict[str, NodeFn] = {
         "planner": _planner(deps),
         "researcher": _researcher(deps),
-        "verifier": _verifier_stub,
-        "writer": _writer_stub,
+        "verifier": _verifier(deps),
+        "writer": _writer(deps),
     }
     graph = StateGraph(RunState)
     for name, fn in nodes.items():
@@ -137,7 +129,27 @@ def _researcher(deps: GraphDeps) -> NodeFn:
     return researcher
 
 
-# --- Stubs: researcher stub is used only without research deps; verifier/writer → Sprint 3. ---
+def _verifier(deps: GraphDeps) -> NodeFn:
+    if deps.evidence is None or deps.claims is None:
+        return _verifier_stub
+
+    async def verifier(state: RunState) -> dict[str, Any]:
+        return await run_verifier(state, deps)
+
+    return verifier
+
+
+def _writer(deps: GraphDeps) -> NodeFn:
+    if deps.evidence is None or deps.claims is None or deps.reports is None:
+        return _writer_stub
+
+    async def writer(state: RunState) -> dict[str, Any]:
+        return await run_writer(state, deps)
+
+    return writer
+
+
+# --- Stubs: used only when the corresponding stores are not wired (old tests, partial setups).
 
 
 async def _researcher_stub(state: RunState) -> dict[str, Any]:
