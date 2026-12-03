@@ -82,24 +82,41 @@ yanlış atfı yine engeller); iki fetch arasında içeriği değişen sayfanın
 
 **Çıkış koşulu:** Kaynaklı rapor ve partial sonuç üretimi.
 
-- [ ] Claim çıkarma; `claims` / `claim_evidence` tabloları
-- [ ] Verifier: supported / contradicted / insufficient + pasaj referansı; kaynak ID varlık + pasaj içerik kontrolü — EV-04
-- [ ] Çelişen kaynakları ayrı tutma (koşul/tarih ile) — EV-05
-- [ ] `VERIFYING → RESEARCHING` döngüsü (max 2 ek tur)
-- [ ] Writer: yalnız kayıtlı kanıt; 8 bölümlü rapor formatı; kaynakça DB'den otomatik — FR-04, UI-03
-- [ ] Atıf doğrulama kapısı (geçmeyen rapor yayımlanmaz)
-- [ ] Budget servisi: token/maliyet/süre/tool sayısı + rezervasyon; aşımda `PARTIAL` + neden — OR-04, FR-05
-- [ ] İptal: yeni çağrı yok, kanıt korunur — UI-05
-- [ ] `GET /v1/runs/{id}/report` (hazır değilse 409), `GET /v1/runs/{id}/events` (SSE + Last-Event-ID) — UI-02
-- [ ] CLI: başlat, olay akışını izle, iptal, raporu indir — UI-01, UI-04
-- [ ] Testler: T-05, T-06, T-07, T-11, T-12, T-13
-- [ ] SEC-02 (Sprint 2 güvenlik incelemesinden): kanıt pasajları, başlıklar, snippet'ler ve hata/not metinleri
+- [x] Claim çıkarma; `claims` / `claim_evidence` tabloları (migration 0003, + `task_results`, `reports`)
+- [x] Verifier: supported / contradicted / insufficient + pasaj referansı; kaynak ID varlık + pasaj içerik kontrolü — EV-04
+- [x] Çelişen kaynakları ayrı tutma (koşul/tarih ile) — EV-05
+- [x] `VERIFYING → RESEARCHING` döngüsü (max 2 ek tur; tur bazlı `task_results`, hedef görevler + takip sorguları)
+- [x] Writer: yalnız kayıtlı kanıt; 8 bölümlü rapor formatı; kaynakça DB'den otomatik — FR-04, UI-03
+- [x] Atıf doğrulama kapısı (geçmeyen rapor yayımlanmaz; LLM taslağı geçmezse deterministik rapor)
+- [x] Budget servisi: token/maliyet/süre/tool sayısı + rezervasyon; aşımda `PARTIAL` + neden — OR-04, FR-05
+- [x] İptal: yeni çağrı yok, kanıt korunur — UI-05
+- [x] `GET /v1/runs/{id}/report` (hazır değilse 409), `GET /v1/runs/{id}/events` (SSE + Last-Event-ID) — UI-02;
+  ayrıca `/claims` ve `/evidence/{evidence_id}`
+- [x] CLI: başlat, olay akışını izle (SSE, kopunca Last-Event-ID ile yeniden bağlanma, polling yedeği), iptal,
+  raporu indir (`are report --format md|json`), `are claims` — UI-01, UI-04
+- [x] Testler: T-05, T-06, T-07, T-11, T-12, T-13 — 743 test, coverage %95 (graph/doğrulama modülleri %95-100)
+- [x] SEC-02 (Sprint 2 güvenlik incelemesinden): kanıt pasajları, başlıklar, snippet'ler ve hata/not metinleri
   LLM'e run başına rastgele nonce'lu sınırlayıcılar içinde verilir (içerideki benzer sınırlayıcılar escape edilir);
   sistem prompt'u bunların veri olduğunu söyler. Verifier/Writer yalnız yapılandırılmış çıktı üretir; her atıf aynı
   run'daki evidence id'sine kodla eşlenir. Markdown/HTML'de başlık ve URL'ler escape edilir. Snippet-only kanıt
   sağlayıcı metni sayılır, kesin iddiayı tek başına desteklemez.
-- [ ] Yeniden araştırma turu: tamamlanmış görev sonuçlarını geçersiz kılma veya yeni görev anahtarı (şu an resume
-  için tamamlanan görevler atlanıyor)
+- [x] Yeniden araştırma turu: sonuçlar (task_key, round) bazında saklanır; eski tur iddiaları yeni tur iddialarıyla
+  aynı transaction'da `superseded` olur
+- [x] Güvenlik incelemesi (security-reviewer) + düzeltmeler: kontrol/format karakterleri girişte ve çıkışta
+  temizlenir (terminal kaçış dizileri, NUL, bidi/sıfır genişlik); NFKC ile sınırlayıcı benzerleri; atıf kapısında
+  sayı kontrolü (her sayı atıf verilen iddialarda geçmeli) ve `[1]`/`(S2)` gibi sahte atıf reddi; alıntı en az 20
+  karakter/4 kelime ve SUPPORTED iddianın sayıları destekleyen alıntıda olmalı; SSE ömür sınırı (600 sn) + sahip
+  başına 3 / süreç başına 50 akış (aşımda 429); SQL hata loglarında parametre yok; event cursor int64 sınırı;
+  doğrulama geri bildiriminde model girdisi yok; Markdown yanıtında `nosniff`
+
+**Sprint 3 notları:** Uçtan uca Docker + CLI ile doğrulandı (fake provider: 3 görev, 13 tool, 8 LLM çağrısı, 4
+SUPPORTED iddia, `COMPLETED`, 8 bölümlü rapor, [S#] → kaynakça). Tool limiti + kanıt → VERIFYING (verifier tool
+kullanmaz, ek tur açmaz), süre limiti + kanıt → WRITING (yazar LLM'siz deterministik rapor). Açık: çökme sonrası
+doğrulama harcaması kalıcı değil (yeniden denenen görevin kullanımı state'e eklenmez, lease kayıpları bütçeyi
+aşabilir; Sprint 4'te görev başına kullanım saklanacak); writer tekrarları arasında süre kontrolü yok; writer
+resume'da kayıtlı raporu yeniden kullanmıyor (çökme → rapor v2); sayı kontrolü yazıyla yazılmış sayıları ve birim
+dönüşümlerini yakalamaz; `date_reason` gibi sistem metinleri rapor dilinden bağımsız İngilizce; Anthropic ile
+gerçek model testi yapılmadı.
 
 ## Sprint 4 — Evaluation & sertleştirme
 

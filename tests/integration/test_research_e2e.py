@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
-from app.db.models import Event, Evidence, Run, Source, Task
+from app.db.models import Event, Evidence, Run, Source, Task, TaskResult
 from app.llm.fake import FakeProvider
 from app.schemas.common import RunStatus
 from app.schemas.evidence import SourceStatus, TaskResearchResult
@@ -47,8 +47,8 @@ async def test_sprint2_run_persists_sources_and_evidence(
     async with sessionmaker() as s:
         run = await s.get(Run, run_id)
         assert run is not None
-        # Verifier and writer are still Sprint 3 stubs, so the run ends PARTIAL with evidence.
-        assert run.status == RunStatus.PARTIAL
+        # With the default fake verifier and writer the whole pipeline finishes.
+        assert run.status == RunStatus.COMPLETED
         n_sources = await s.scalar(select(func.count()).where(Source.run_id == run_id))
         n_evidence = await s.scalar(select(func.count()).where(Evidence.run_id == run_id))
         assert n_sources and n_sources > 0
@@ -61,7 +61,17 @@ async def test_sprint2_run_persists_sources_and_evidence(
         assert all("ESP32-S3" in p for p in passages)
         tasks = list((await s.execute(select(Task).where(Task.run_id == run_id))).scalars())
         assert tasks and all(t.status == "DONE" for t in tasks)
-        assert all(TaskResearchResult.model_validate(t.result_json) for t in tasks)
+        results = list(
+            (
+                await s.execute(
+                    select(TaskResult.task_key, TaskResult.result_json).where(
+                        TaskResult.run_id == run_id
+                    )
+                )
+            ).all()
+        )
+        assert {k for k, _ in results} == {t.task_key for t in tasks}
+        assert all(TaskResearchResult.model_validate(data).round == 0 for _, data in results)
         events = list(
             (
                 await s.execute(

@@ -1,4 +1,4 @@
-"""Postgres implementation of EvidenceStorePort (EV-01, EV-02).
+"""Postgres implementation of EvidenceStorePort (EV-01, EV-02, OR-02).
 
 Semantics mirror `app.graph.evidence_store.InMemoryEvidenceStore`. Every write runs in one
 transaction that
@@ -13,15 +13,14 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import repository as repo
-from app.db.models import Evidence, Source, Task
+from app.db.models import Evidence, Source, TaskResult
 from app.graph.evidence_store import source_keys
 from app.graph.store import LeaseLost
-from app.schemas.common import TaskStatus
 from app.schemas.evidence import (
     EvidenceRecord,
     ExtractionMethod,
@@ -192,51 +191,52 @@ class PgEvidenceStore:
         return [ids[p.passage_hash] for p in passages]
 
     async def save_task_result(self, run_id: UUID, result: TaskResearchResult) -> None:
-        payload = result.model_dump(mode="json")
+        """Upsert by (run_id, task_key, round) into `task_results` (OR-02). Earlier rounds of
+        the same task are kept; `tasks.result_json` is no longer written."""
         async with self._sm.begin() as s:
             if not await repo.hold_lease(s, run_id, self._worker_id):
                 raise LeaseLost(str(run_id))
-            # The planner commit normally created the row; if not, create a minimal one rather
-            # than lose the result. Status is left to the run store's task sync.
-            stmt = insert(Task).values(
+            stmt = insert(TaskResult).values(
                 run_id=run_id,
                 task_key=result.task_key,
-                question="",
-                status=TaskStatus.PENDING.value,
-                depends_on=[],
-                result_json=payload,
+                round=result.round,
+                result_json=result.model_dump(mode="json"),
             )
             await s.execute(
                 stmt.on_conflict_do_update(
-                    index_elements=[Task.run_id, Task.task_key],
-                    set_={"result_json": stmt.excluded.result_json},
+                    index_elements=[TaskResult.run_id, TaskResult.task_key, TaskResult.round],
+                    set_={"result_json": stmt.excluded.result_json, "created_at": func.now()},
                 )
             )
 
     async def load_task_results(
         self, run_id: UUID, round: int | None = 0
     ) -> dict[str, TaskResearchResult]:
-        # TODO(Sprint 3 backend): per-round storage (task_results table). Until then only
-        # round 0 lives in tasks.result_json.
-        if round not in (0, None):
-            return {}
+        stmt = (
+            select(TaskResult.task_key, TaskResult.result_json)
+            .where(TaskResult.run_id == run_id)
+            .order_by(TaskResult.round)
+        )
+        if round is not None:
+            stmt = stmt.where(TaskResult.round == round)
+        async with self._sm() as s:
+            rows = (await s.execute(stmt)).all()
+        # Ascending rounds: with round=None a later round overwrites an earlier one per task.
+        return {key: TaskResearchResult.model_validate(data) for key, data in rows}
+
+    async def task_results_all_rounds(self, run_id: UUID) -> dict[str, list[TaskResearchResult]]:
         async with self._sm() as s:
             rows = (
                 await s.execute(
-                    select(Task.task_key, Task.result_json).where(
-                        Task.run_id == run_id, Task.result_json.is_not(None)
-                    )
+                    select(TaskResult.task_key, TaskResult.result_json)
+                    .where(TaskResult.run_id == run_id)
+                    .order_by(TaskResult.task_key, TaskResult.round)
                 )
             ).all()
-            return {
-                key: TaskResearchResult.model_validate(data)
-                for key, data in rows
-                if data is not None  # a JSON 'null' is "no result" too
-            }
-
-    async def task_results_all_rounds(self, run_id: UUID) -> dict[str, list[TaskResearchResult]]:
-        # TODO(Sprint 3 backend): read every round from the task_results table.
-        return {k: [v] for k, v in (await self.load_task_results(run_id)).items()}
+        out: dict[str, list[TaskResearchResult]] = {}
+        for key, data in rows:
+            out.setdefault(key, []).append(TaskResearchResult.model_validate(data))
+        return out
 
     async def get_sources(self, run_id: UUID, ids: list[UUID]) -> list[SourceRecord]:
         if not ids:

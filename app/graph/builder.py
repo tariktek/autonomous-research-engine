@@ -1,7 +1,9 @@
 """LangGraph wiring (SRS §04).
 
 Every node is wrapped by `_guarded`, which (1) checks lease and cancel, (2) applies the budget
-guard, (3) runs the node, and (4) commits state + checkpoint + events atomically. Routing after
+guard (see `supervisor.budget_action`: a limit before the researcher/verifier routes to WRITING
+for a partial report, before the writer runs it without the model), (3) runs the node, and
+(4) commits state + checkpoint + events atomically. Routing after
 every node goes through the Supervisor's `route`, so a resumed run re-enters at the node that
 matches its last committed status and never re-runs a completed step (OR-02).
 """
@@ -18,7 +20,14 @@ from app.agents.researcher import ResearchDeps
 from app.graph.deps import AnalysisConfig, GraphDeps
 from app.graph.research_node import run_researcher
 from app.graph.store import EventSpec, RunStorePort
-from app.graph.supervisor import END, NODE_FOR_STATUS, budget_stop_reason, route
+from app.graph.supervisor import (
+    END,
+    NODE_FOR_STATUS,
+    BudgetAction,
+    budget_action,
+    budget_stop_reason,
+    route,
+)
 from app.graph.verify_node import run_verifier
 from app.graph.write_node import run_writer
 from app.schemas.common import RunStatus, TaskStatus
@@ -40,9 +49,11 @@ def build_graph(deps: GraphDeps) -> Any:
         "verifier": _verifier(deps),
         "writer": _writer(deps),
     }
+    # What a node runs instead when a limit is reached before it (only the writer has one).
+    without_llm: dict[str, NodeFn] = {"writer": _writer(deps, llm_allowed=False)}
     graph = StateGraph(RunState)
     for name, fn in nodes.items():
-        graph.add_node(name, _guarded(name, fn, deps.store))
+        graph.add_node(name, _guarded(name, fn, deps.store, without_llm=without_llm.get(name)))
     targets: dict[Hashable, str] = {END: END}
     targets.update({n: n for n in NODE_FOR_STATUS.values()})
     graph.add_conditional_edges(START, route, targets)
@@ -58,16 +69,37 @@ async def run_graph(deps: GraphDeps, state: RunState) -> RunState:
     return result if isinstance(result, RunState) else RunState.model_validate(result)
 
 
-def _guarded(name: str, fn: NodeFn, store: RunStorePort) -> NodeFn:
+def _guarded(
+    name: str, fn: NodeFn, store: RunStorePort, *, without_llm: NodeFn | None = None
+) -> NodeFn:
     async def node(state: RunState) -> dict[str, Any]:
+        delta: dict[str, Any]
+        events: list[EventSpec]
         control = await store.check_control(state.run_id)  # raises LeaseLost
         if control.cancel_requested:
-            delta: dict[str, Any] = {"status": RunStatus.CANCELLED}
-            events: list[EventSpec] = [("run_cancelled", {"at_node": name})]
-        elif (reason := budget_stop_reason(state)) is not None:
-            # TODO(Sprint 3): route to the writer for a partial report from collected evidence.
-            delta = {"status": RunStatus.PARTIAL, "partial_reason": reason}
-            events = [("budget_exhausted", {"at_node": name, "reason": reason})]
+            # FR-05 / UI-05: stop at once; stored evidence and checkpoints stay readable.
+            delta = {"status": RunStatus.CANCELLED}
+            events = [("run_cancelled", {"at_node": name})]
+        elif (reason := budget_stop_reason(state, node=name)) is not None:
+            budget_event: EventSpec = ("budget_exhausted", {"at_node": name, "reason": reason})
+            partial_reason = state.partial_reason or reason
+            action = budget_action(name, state)
+            if action == BudgetAction.WRITE_WITHOUT_LLM and without_llm is not None:
+                # OR-04: a limit never blocks the report; it is written without the model.
+                await store.emit(state.run_id, *budget_event)
+                await store.emit(state.run_id, "node_started", {"node": name, "llm": False})
+                delta = await without_llm(
+                    state.model_copy(update={"partial_reason": partial_reason})
+                )
+                if delta.get("status") != RunStatus.CANCELLED:
+                    delta.setdefault("partial_reason", partial_reason)
+                events = [("node_completed", {"node": name})]
+            elif action == BudgetAction.WRITE_PARTIAL:
+                delta = {"status": RunStatus.WRITING, "partial_reason": partial_reason}
+                events = [budget_event]
+            else:
+                delta = {"status": RunStatus.PARTIAL, "partial_reason": partial_reason}
+                events = [budget_event]
         else:
             await store.emit(state.run_id, "node_started", {"node": name})
             delta = await fn(state)
@@ -139,12 +171,12 @@ def _verifier(deps: GraphDeps) -> NodeFn:
     return verifier
 
 
-def _writer(deps: GraphDeps) -> NodeFn:
+def _writer(deps: GraphDeps, *, llm_allowed: bool = True) -> NodeFn:
     if deps.evidence is None or deps.claims is None or deps.reports is None:
         return _writer_stub
 
     async def writer(state: RunState) -> dict[str, Any]:
-        return await run_writer(state, deps)
+        return await run_writer(state, deps, llm_allowed=llm_allowed)
 
     return writer
 
@@ -169,4 +201,4 @@ async def _writer_stub(state: RunState) -> dict[str, Any]:
         reason = "verification and writing not implemented yet"
     else:
         reason = "research stage not implemented yet"
-    return {"status": RunStatus.PARTIAL, "partial_reason": reason}
+    return {"status": RunStatus.PARTIAL, "partial_reason": state.partial_reason or reason}

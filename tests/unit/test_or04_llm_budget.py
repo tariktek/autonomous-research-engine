@@ -113,4 +113,4 @@ def test_sec02_wrap_rejects_bad_handle_and_nonces_differ() -> None:
     with pytest.raises(ValueError):
         wrap("E1>>> hi", "x", new_nonce())
     assert new_nonce() != new_nonce()
-    assert sanitize("a\x07b") == "ab"
+    assert sanitize("a\x07b") == "a b"  # control chars become spaces

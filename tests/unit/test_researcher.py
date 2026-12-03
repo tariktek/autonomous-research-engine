@@ -53,7 +53,7 @@ async def _node(state, deps, store=None):  # type: ignore[no-untyped-def]
 # --------------------------------------------------------------------------- budget
 
 
-async def test_or04_fr05_tool_budget_never_exceeded_and_partial(make_state) -> None:
+async def test_or04_fr05_tool_budget_never_exceeded_and_verifies_partial(make_state) -> None:
     search, fetcher = FakeSearch(), FakeFetcher()
     deps = deps_with(search, fetcher)
     plan = plan_of(subtask("t1", "a one"), subtask("t2", "b two"), subtask("t3", "c three"))
@@ -62,7 +62,9 @@ async def test_or04_fr05_tool_budget_never_exceeded_and_partial(make_state) -> N
 
     assert len(search.calls) + len(fetcher.calls) == 5
     assert final.usage.tool_calls == 5
-    assert final.status == RunStatus.PARTIAL
+    # OR-04: evidence was collected, so it is verified (no tools needed) and a partial report
+    # is written from it.
+    assert final.status == RunStatus.VERIFYING
     assert final.partial_reason == "tool call limit reached (5)"
     [payload] = [p for _, t, p in store.events if t == "tool_budget_exhausted"]
     assert payload["limit"] == "tool_budget" and payload["tool_calls_this_node"] == 5
@@ -91,7 +93,11 @@ async def test_or04_budget_counts_usage_already_spent(make_state) -> None:
     final, _ = await _node(state, deps_with(search, fetcher))
     assert len(search.calls) + len(fetcher.calls) == 3
     assert final.usage.tool_calls == 10
-    assert final.status == RunStatus.PARTIAL
+    assert final.evidence_ids
+    assert (
+        final.status == RunStatus.VERIFYING
+    )  # tool limit with evidence → verify, then partial report (OR-04)
+    assert final.partial_reason == "tool call limit reached (10)"
 
 
 async def test_or04_time_limit_stops_tool_calls(make_state) -> None:

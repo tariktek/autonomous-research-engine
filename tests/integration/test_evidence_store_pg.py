@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import Evidence, Run, Source, Task
+from app.db.models import Evidence, Run, Source, Task, TaskResult
 from app.graph.store import LeaseLost
 from app.schemas.common import TaskStatus
 from app.schemas.evidence import SourceStatus, TaskResearchResult
@@ -31,22 +31,7 @@ async def _leased_run(
     return run_id
 
 
-_PENDING_BACKEND = {"check_task_results_are_kept_per_round"}  # TODO(Sprint 3): task_results table
-
-
-@pytest.mark.parametrize(
-    "check",
-    [
-        pytest.param(
-            c,
-            marks=pytest.mark.xfail(reason="per-round task results land in Sprint 3", strict=True),
-        )
-        if c.__name__ in _PENDING_BACKEND
-        else c
-        for c in CHECKS
-    ],
-    ids=lambda c: c.__name__.removeprefix("check_"),
-)
+@pytest.mark.parametrize("check", CHECKS, ids=lambda c: c.__name__.removeprefix("check_"))
 async def test_t02_ev01_pg_store_contract(
     sessionmaker: async_sessionmaker[AsyncSession], check: Check
 ) -> None:
@@ -87,7 +72,7 @@ async def test_t10_ev01_writes_fenced_by_lease(
 
     async with sessionmaker() as s:
         assert (await s.execute(select(func.count()).select_from(Evidence))).scalar_one() == 0
-        assert (await s.execute(select(func.count()).select_from(Task))).scalar_one() == 0
+        assert (await s.execute(select(func.count()).select_from(TaskResult))).scalar_one() == 0
 
 
 async def test_t02_or01_concurrent_add_source_same_url_yields_one_row(
@@ -169,9 +154,11 @@ async def test_ev01_upgrade_keeps_old_url_keys(
     assert worse.status == SourceStatus.FETCHED
 
 
-async def test_or02_task_result_roundtrip_creates_missing_task_row(
+async def test_or02_task_results_per_round_leave_task_rows_alone(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
+    """Results live in task_results keyed by (run, task, round); the planner-owned tasks rows
+    (question, status) are not touched and need not exist."""
     run_id = await _leased_run(sessionmaker)
     store = PgEvidenceStore(sessionmaker, WORKER)
     async with sessionmaker.begin() as s:
@@ -185,19 +172,32 @@ async def test_or02_task_result_roundtrip_creates_missing_task_row(
     await store.save_task_result(
         run_id, TaskResearchResult(task_key="t2", status="FAILED", note="tool budget exhausted")
     )
+    await store.save_task_result(
+        run_id, TaskResearchResult(task_key="t1", round=2, status="DONE", note="round 2")
+    )
     loaded = await store.load_task_results(run_id)
     assert set(loaded) == {"t1", "t2"}  # t3 has no result yet
     assert loaded["t1"].evidence_ids == [ev_id]
     assert loaded["t2"].note == "tool budget exhausted"
+    assert await store.load_task_results(run_id, round=1) == {}
+    latest = await store.load_task_results(run_id, round=None)
+    assert latest["t1"].note == "round 2" and latest["t2"].round == 0
 
     async with sessionmaker() as s:
         rows = {
             t.task_key: t
             for t in (await s.execute(select(Task).where(Task.run_id == run_id))).scalars()
         }
+        n_results = await s.scalar(
+            select(func.count()).select_from(TaskResult).where(TaskResult.run_id == run_id)
+        )
+    assert set(rows) == {"t1", "t3"}
     assert rows["t1"].question == "Q1?" and rows["t1"].status == TaskStatus.RUNNING.value
-    assert rows["t2"].question == ""
-    assert await PgEvidenceStore(sessionmaker, WORKER).load_task_results(uuid.uuid4()) == {}
+    assert rows["t1"].result_json is None
+    assert n_results == 3
+    other = PgEvidenceStore(sessionmaker, WORKER)
+    assert await other.load_task_results(uuid.uuid4()) == {}
+    assert await other.task_results_all_rounds(uuid.uuid4()) == {}
 
 
 async def test_evidence_rows_removed_with_run(
@@ -212,3 +212,4 @@ async def test_evidence_rows_removed_with_run(
     async with sessionmaker() as s:
         assert (await s.execute(select(func.count()).select_from(Source))).scalar_one() == 0
         assert (await s.execute(select(func.count()).select_from(Evidence))).scalar_one() == 0
+        assert (await s.execute(select(func.count()).select_from(TaskResult))).scalar_one() == 0

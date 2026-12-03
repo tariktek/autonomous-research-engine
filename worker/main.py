@@ -21,7 +21,7 @@ from app.config import Settings, get_settings
 from app.db import repository as repo
 from app.db.models import Run
 from app.db.session import make_engine, make_sessionmaker
-from app.graph.builder import GraphDeps, run_graph
+from app.graph.builder import AnalysisConfig, GraphDeps, run_graph
 from app.graph.evidence_store import EvidenceStorePort
 from app.graph.store import LeaseLost, RunStorePort
 from app.llm.base import LLMAdapter
@@ -30,6 +30,7 @@ from app.logging import configure_logging
 from app.schemas.common import RunStatus
 from app.schemas.runs import RunLimits
 from app.schemas.state import RunState
+from app.services.claim_store import PgClaimStore
 from app.services.evidence_store import PgEvidenceStore
 from app.services.run_store import PgRunStore
 from app.tools.factory import build_extractor, build_fetcher, build_search
@@ -39,6 +40,7 @@ log = logging.getLogger("worker")
 
 StoreFactory = Callable[[async_sessionmaker[AsyncSession], str], RunStorePort]
 EvidenceFactory = Callable[[async_sessionmaker[AsyncSession], str], EvidenceStorePort]
+ClaimFactory = Callable[[async_sessionmaker[AsyncSession], str], PgClaimStore]
 
 
 @dataclass(frozen=True)
@@ -67,6 +69,7 @@ class Worker:
     store_factory: StoreFactory = field(default=PgRunStore)
     tools: ResearchTools | None = None
     evidence_factory: EvidenceFactory = field(default=PgEvidenceStore)
+    claim_factory: ClaimFactory = field(default=PgClaimStore)
 
     async def run_forever(self, stop: asyncio.Event) -> None:
         log.info("worker started", extra={"worker_id": self.worker_id})
@@ -111,12 +114,7 @@ class Worker:
                 )
             else:
                 await store.emit(run.id, "run_resumed", {"status": state.status.value})
-            deps = GraphDeps(
-                llm=self.llm,
-                store=store,
-                validation_retries=self.settings.llm_validation_retries,
-                research=self._research_deps(),
-            )
+            deps = self._graph_deps(store)
             final = await run_graph(deps, state)
             log.info("run finished", extra=extra | {"status": final.status.value})
         except LeaseLost:
@@ -131,15 +129,30 @@ class Worker:
             with contextlib.suppress(asyncio.CancelledError):
                 await renewer
 
-    def _research_deps(self) -> ResearchDeps | None:
+    def _graph_deps(self, store: RunStorePort) -> GraphDeps:
+        """Full pipeline when research tools are configured; without tools the Sprint 1 stubs
+        run (kept for focused worker tests)."""
         if self.tools is None:
-            return None
-        return ResearchDeps.from_settings(
-            self.settings,
-            search=self.tools.search,
-            fetcher=self.tools.fetcher,
-            extractor=self.tools.extractor,
-            evidence=self.evidence_factory(self.sessionmaker, self.worker_id),
+            return GraphDeps(
+                llm=self.llm, store=store, validation_retries=self.settings.llm_validation_retries
+            )
+        evidence = self.evidence_factory(self.sessionmaker, self.worker_id)
+        claims = self.claim_factory(self.sessionmaker, self.worker_id)
+        return GraphDeps(
+            llm=self.llm,
+            store=store,
+            validation_retries=self.settings.llm_validation_retries,
+            research=ResearchDeps.from_settings(
+                self.settings,
+                search=self.tools.search,
+                fetcher=self.tools.fetcher,
+                extractor=self.tools.extractor,
+                evidence=evidence,
+            ),
+            evidence=evidence,
+            claims=claims,
+            reports=claims,
+            analysis=AnalysisConfig.from_settings(self.settings),
         )
 
     async def _load_state(self, run: Run) -> RunState:

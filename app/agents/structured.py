@@ -84,11 +84,23 @@ async def call_structured[T: BaseModel, R](
         try:
             return validate(result.output), usage, attempt
         except (ValueError, ValidationError) as exc:
-            last_error = LLMOutputInvalid("domain_validation", str(exc)[:500])
+            last_error = LLMOutputInvalid("domain_validation", _describe(exc)[:500])
             feedback = _feedback(last_error.message)
 
     assert last_error is not None
     raise StructuredCallError(last_error, usage, retries + 1)
+
+
+def _describe(exc: ValueError | ValidationError) -> str:
+    """Feedback text without the model's own input values: a pydantic error lists only field
+    locations and messages (its str() would echo injection-shaped input outside the untrusted
+    framing). Our own ValueErrors name handles only via `show_handle`."""
+    if isinstance(exc, ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+            for err in exc.errors(include_input=False, include_url=False)[:8]
+        )
+    return str(exc)
 
 
 def _feedback(message: str) -> str:

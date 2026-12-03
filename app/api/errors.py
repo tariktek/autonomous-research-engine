@@ -11,7 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import Response
 
 from app.schemas.errors import ErrorDetail, ErrorResponse
-from app.services.run_service import IdempotencyConflict, NotFound
+from app.services.run_service import IdempotencyConflict, NotFound, ReportNotReady
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +52,11 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(NotFound)
     async def on_not_found(request: Request, exc: NotFound) -> JSONResponse:
         # Same answer for "does not exist" and "belongs to someone else" (SEC-03).
-        return error_response(request, status.HTTP_404_NOT_FOUND, "not_found", "run not found")
+        return error_response(request, status.HTTP_404_NOT_FOUND, "not_found", exc.message)
+
+    @app.exception_handler(ReportNotReady)
+    async def on_report_not_ready(request: Request, exc: ReportNotReady) -> JSONResponse:
+        return error_response(request, status.HTTP_409_CONFLICT, "report_not_ready", exc.message)
 
     @app.exception_handler(IdempotencyConflict)
     async def on_idem(request: Request, exc: IdempotencyConflict) -> JSONResponse:
@@ -65,9 +69,12 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def on_http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        code = {401: "unauthorized", 404: "not_found", 405: "method_not_allowed"}.get(
-            exc.status_code, "http_error"
-        )
+        code = {
+            401: "unauthorized",
+            404: "not_found",
+            405: "method_not_allowed",
+            429: "rate_limited",
+        }.get(exc.status_code, "http_error")
         return error_response(request, exc.status_code, code, str(exc.detail))
 
     @app.exception_handler(Exception)

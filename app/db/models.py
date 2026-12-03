@@ -66,6 +66,7 @@ class Task(Base):
     status: Mapped[str] = mapped_column(String(32))
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     depends_on: Mapped[list[Any]] = mapped_column(default=list)
+    # Unused since migration 0003: research results live in `task_results` (one per round).
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
     __table_args__ = (UniqueConstraint("run_id", "task_key"),)
@@ -172,3 +173,73 @@ class Evidence(Base):
         UniqueConstraint("source_id", "passage_hash"),
         Index("ix_evidence_run_id_ordinal", "run_id", "ordinal"),
     )
+
+
+class TaskResult(Base):
+    """Outcome of researching one sub-task in one research round (OR-02). A resumed researcher
+    skips tasks that already have a result for the current round; a follow-up round
+    (VERIFYING → RESEARCHING) adds a new row instead of overwriting the earlier one."""
+
+    __tablename__ = "task_results"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    task_key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    round: Mapped[int] = mapped_column(Integer, primary_key=True)
+    result_json: Mapped[dict[str, Any]]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Claim(Base):
+    """An atomic factual statement with its final verdict (EV-04, EV-05). `ordinal` keeps
+    insertion order; claims of a re-researched task from earlier rounds are `superseded`."""
+
+    __tablename__ = "claims"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"))
+    ordinal: Mapped[int] = mapped_column(BigInteger, Identity(always=True))
+    task_key: Mapped[str] = mapped_column(String(16))
+    round: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    conditions: Mapped[str] = mapped_column(Text, default="")
+    verdict: Mapped[str] = mapped_column(String(16))
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    reason_code: Mapped[str | None] = mapped_column(String(64))
+    superseded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (Index("ix_claims_run_id_ordinal", "run_id", "ordinal"),)
+
+
+class ClaimEvidence(Base):
+    """Link from a claim to a cited evidence passage; `position` keeps the link order."""
+
+    __tablename__ = "claim_evidence"
+
+    claim_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("claims.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    evidence_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("evidence.id", ondelete="CASCADE"), index=True
+    )
+    relation: Mapped[str] = mapped_column(String(16))
+    quote: Mapped[str] = mapped_column(Text)
+    condition: Mapped[str] = mapped_column(Text, default="")
+
+
+class Report(Base):
+    """A rendered report version (FR-04, UI-03). Versions count up per run from 1."""
+
+    __tablename__ = "reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer)
+    markdown: Mapped[str] = mapped_column(Text)
+    doc_json: Mapped[dict[str, Any]]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("run_id", "version"),)

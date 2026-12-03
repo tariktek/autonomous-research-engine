@@ -8,14 +8,26 @@ from typing import Any
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Checkpoint, Event, Evidence, Idempotency, Run, Source, Task
+from app.db.models import (
+    Checkpoint,
+    Claim,
+    ClaimEvidence,
+    Event,
+    Evidence,
+    Idempotency,
+    Report,
+    Run,
+    Source,
+    Task,
+)
 from app.schemas.common import ACTIVE_STATUSES, RunStatus
 
 ACTIVE = [s.value for s in ACTIVE_STATUSES]
 
-# Namespace for per-run advisory locks taken by the evidence store (two-int form:
+# Namespaces for per-run advisory locks (two-int form:
 # pg_advisory_xact_lock(namespace, hashtext(run_id))).
 EVIDENCE_LOCK_NAMESPACE = 4501
+REPORT_LOCK_NAMESPACE = 4502
 
 
 async def append_event(
@@ -190,9 +202,20 @@ async def lock_run_evidence(session: AsyncSession, run_id: uuid.UUID) -> None:
     """Serialize evidence-store writes of one run until the transaction ends. Makes
     find-then-insert source dedup race-free and keeps `evidence.ordinal` commit order equal to
     allocation order within a run (no gaps for keyset pagination readers)."""
+    await _advisory_xact_lock(session, EVIDENCE_LOCK_NAMESPACE, run_id)
+
+
+async def lock_run_reports(session: AsyncSession, run_id: uuid.UUID) -> None:
+    """Serialize report writes of one run until the transaction ends, so concurrent
+    `save_report` calls get consecutive versions instead of a unique violation. (The lease fence
+    holds the run row only FOR SHARE, which concurrent writers can share.)"""
+    await _advisory_xact_lock(session, REPORT_LOCK_NAMESPACE, run_id)
+
+
+async def _advisory_xact_lock(session: AsyncSession, namespace: int, run_id: uuid.UUID) -> None:
     await session.execute(
         text("SELECT pg_advisory_xact_lock(:ns, hashtext(:rid))"),
-        {"ns": EVIDENCE_LOCK_NAMESPACE, "rid": str(run_id)},
+        {"ns": namespace, "rid": str(run_id)},
     )
 
 
@@ -231,3 +254,49 @@ async def list_evidence_page(
     if task_key is not None:
         stmt = stmt.where(Evidence.task_key == task_key)
     return [(e, src) for e, src in await session.execute(stmt)]
+
+
+async def get_evidence_with_source(
+    session: AsyncSession, run_id: uuid.UUID, evidence_id: uuid.UUID
+) -> tuple[Evidence, Source] | None:
+    row = (
+        await session.execute(
+            select(Evidence, Source)
+            .join(Source, Source.id == Evidence.source_id)
+            .where(Evidence.run_id == run_id, Evidence.id == evidence_id)
+        )
+    ).one_or_none()
+    return None if row is None else (row[0], row[1])
+
+
+# ------------------------------------------------------------------ claims, reports (EV-04)
+
+
+async def list_claims(
+    session: AsyncSession, run_id: uuid.UUID, include_superseded: bool
+) -> tuple[Sequence[Claim], dict[uuid.UUID, list[tuple[ClaimEvidence, uuid.UUID]]]]:
+    """Claims of a run in insertion order, plus each claim's links in link order paired with
+    the linked evidence's source id."""
+    stmt = select(Claim).where(Claim.run_id == run_id).order_by(Claim.ordinal)
+    if not include_superseded:
+        stmt = stmt.where(Claim.superseded.is_(False))
+    claims = (await session.execute(stmt)).scalars().all()
+    links: dict[uuid.UUID, list[tuple[ClaimEvidence, uuid.UUID]]] = {c.id: [] for c in claims}
+    if claims:
+        rows = await session.execute(
+            select(ClaimEvidence, Evidence.source_id)
+            .join(Evidence, Evidence.id == ClaimEvidence.evidence_id)
+            .where(ClaimEvidence.claim_id.in_(list(links)))
+            .order_by(ClaimEvidence.claim_id, ClaimEvidence.position)
+        )
+        for link, source_id in rows:
+            links[link.claim_id].append((link, source_id))
+    return claims, links
+
+
+async def latest_report(session: AsyncSession, run_id: uuid.UUID) -> Report | None:
+    return (
+        await session.execute(
+            select(Report).where(Report.run_id == run_id).order_by(Report.version.desc()).limit(1)
+        )
+    ).scalar_one_or_none()

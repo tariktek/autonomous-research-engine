@@ -13,9 +13,16 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.textsafe import strip_unsafe
 
 HANDLE_PATTERN = r"^[A-Z][0-9]{1,3}$"  # E12 (evidence), C3 (claim), S4 (source)
+
+
+def _strip_unsafe_str(value: object) -> object:
+    """Stored LLM text loses control/format characters before length checks (SEC-02)."""
+    return strip_unsafe(value) if isinstance(value, str) else value
 
 
 class Verdict(StrEnum):
@@ -80,6 +87,8 @@ class ClaimEvidenceIn(BaseModel):
     quote: str = Field(max_length=1000)
     condition: str = Field(default="", max_length=300)
 
+    _clean = field_validator("quote", "condition", mode="before")(_strip_unsafe_str)
+
 
 class ClaimIn(BaseModel):
     task_key: str
@@ -95,6 +104,8 @@ class ClaimIn(BaseModel):
         "snippet_only, budget_exhausted, verifier_error ...",
     )
     links: list[ClaimEvidenceIn] = Field(default_factory=list)
+
+    _clean = field_validator("text", "conditions", "explanation", mode="before")(_strip_unsafe_str)
 
 
 class ClaimRecord(ClaimIn):

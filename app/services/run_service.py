@@ -1,4 +1,4 @@
-"""Run use-cases behind the REST API (FR-01, FR-03, FR-05, OR-05)."""
+"""Run use-cases behind the REST API (FR-01, FR-03, FR-04, FR-05, OR-05, UI-02, UI-04)."""
 
 import base64
 import binascii
@@ -12,7 +12,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import repository as repo
-from app.db.models import Idempotency, Run
+from app.db.models import Event, Evidence, Idempotency, Run, Source
+from app.schemas.claims import ClaimLinkOut, ClaimList, ClaimOut, EvidenceRelation, Verdict
 from app.schemas.common import RunStatus, Usage
 from app.schemas.evidence import (
     EvidenceOut,
@@ -22,6 +23,7 @@ from app.schemas.evidence import (
     SourceOut,
     SourceStatus,
 )
+from app.schemas.report import ReportDoc, ReportOut
 from app.schemas.runs import (
     EventOut,
     EventPage,
@@ -34,7 +36,29 @@ from app.schemas.runs import (
 
 
 class NotFound(Exception):
-    pass
+    """Unknown run or run of another owner — both get the same answer (SEC-03, T-10)."""
+
+    message = "run not found"
+
+
+class EvidenceNotFound(NotFound):
+    """The run is the caller's, but the evidence id is not part of it."""
+
+    message = "evidence not found"
+
+
+class ReportNotReady(Exception):
+    """No report saved for the run (yet). `status` tells whether one may still come."""
+
+    def __init__(self, status: RunStatus) -> None:
+        super().__init__(status.value)
+        self.status = status
+
+    @property
+    def message(self) -> str:
+        if self.status.is_terminal:
+            return f"run ended with status {self.status.value} without a report"
+        return f"report not ready yet (status={self.status.value})"
 
 
 class IdempotencyConflict(Exception):
@@ -66,6 +90,34 @@ def decode_cursor(cursor: str) -> int:
     if value > _BIGINT_MAX:  # would overflow the BIGINT bind parameter → 500 instead of 422
         raise InvalidCursor(cursor)
     return value
+
+
+def _event_out(e: Event) -> EventOut:
+    return EventOut(seq=e.seq, event_type=e.event_type, payload=e.payload, created_at=e.created_at)
+
+
+def _evidence_out(ev: Evidence, src: Source) -> EvidenceOut:
+    return EvidenceOut(
+        id=ev.id,
+        task_key=ev.task_key,
+        passage=ev.passage,
+        locator=ev.locator,
+        passage_hash=ev.passage_hash,
+        extraction_method=ExtractionMethod(ev.extraction_method),
+        retrieved_at=ev.retrieved_at,
+        source=SourceOut(
+            id=src.id,
+            url=src.url,
+            final_url=src.final_url,
+            title=src.title,
+            status=SourceStatus(src.status),
+            kind=SourceKind(src.kind),
+            trust_reason=src.trust_reason,
+            published_at=src.published_at,
+            date_reason=src.date_reason,
+            retrieved_at=src.retrieved_at,
+        ),
+    )
 
 
 def request_hash(body: RunCreate) -> str:
@@ -186,10 +238,7 @@ class RunService:
             if run is None:
                 raise NotFound(str(run_id))
             rows = await repo.list_events(s, run_id, after, limit)
-        events = [
-            EventOut(seq=e.seq, event_type=e.event_type, payload=e.payload, created_at=e.created_at)
-            for e in rows
-        ]
+        events = [_event_out(e) for e in rows]
         return EventPage(
             run_id=run_id,
             events=events,
@@ -213,32 +262,90 @@ class RunService:
             rows = await repo.list_evidence_page(s, run_id, after, limit + 1, task_key)
         more = len(rows) > limit
         rows = rows[:limit]
-        items = [
-            EvidenceOut(
-                id=ev.id,
-                task_key=ev.task_key,
-                passage=ev.passage,
-                locator=ev.locator,
-                passage_hash=ev.passage_hash,
-                extraction_method=ExtractionMethod(ev.extraction_method),
-                retrieved_at=ev.retrieved_at,
-                source=SourceOut(
-                    id=src.id,
-                    url=src.url,
-                    final_url=src.final_url,
-                    title=src.title,
-                    status=SourceStatus(src.status),
-                    kind=SourceKind(src.kind),
-                    trust_reason=src.trust_reason,
-                    published_at=src.published_at,
-                    date_reason=src.date_reason,
-                    retrieved_at=src.retrieved_at,
-                ),
-            )
-            for ev, src in rows
-        ]
         return EvidencePage(
             run_id=run_id,
-            items=items,
+            items=[_evidence_out(ev, src) for ev, src in rows],
             next_cursor=encode_cursor(rows[-1][0].ordinal) if more else None,
         )
+
+    async def evidence_item(self, owner_id: str, run_id: UUID, evidence_id: UUID) -> EvidenceOut:
+        """One evidence passage with its source — what a report citation opens (UI-04)."""
+        async with self._sm() as s:
+            if await repo.get_owned_run(s, owner_id, run_id) is None:
+                raise NotFound(str(run_id))
+            row = await repo.get_evidence_with_source(s, run_id, evidence_id)
+        if row is None:
+            raise EvidenceNotFound(str(evidence_id))
+        return _evidence_out(*row)
+
+    async def claims(self, owner_id: str, run_id: UUID, include_superseded: bool) -> ClaimList:
+        """Claims with verdicts and their evidence links, in insertion order (EV-04, EV-05)."""
+        async with self._sm() as s:
+            if await repo.get_owned_run(s, owner_id, run_id) is None:
+                raise NotFound(str(run_id))
+            claims, links = await repo.list_claims(s, run_id, include_superseded)
+        return ClaimList(
+            run_id=run_id,
+            items=[
+                ClaimOut(
+                    id=c.id,
+                    task_key=c.task_key,
+                    round=c.round,
+                    text=c.text,
+                    conditions=c.conditions,
+                    verdict=Verdict(c.verdict),
+                    explanation=c.explanation,
+                    reason_code=c.reason_code,
+                    links=[
+                        ClaimLinkOut(
+                            evidence_id=link.evidence_id,
+                            source_id=source_id,
+                            relation=EvidenceRelation(link.relation),
+                            quote=link.quote,
+                            condition=link.condition,
+                        )
+                        for link, source_id in links[c.id]
+                    ],
+                )
+                for c in claims
+            ],
+        )
+
+    async def report(self, owner_id: str, run_id: UUID) -> ReportOut:
+        """Latest report version (FR-04, UI-03). ReportNotReady while none exists."""
+        async with self._sm() as s:
+            run = await repo.get_owned_run(s, owner_id, run_id)
+            if run is None:
+                raise NotFound(str(run_id))
+            row = await repo.latest_report(s, run_id)
+            if row is None:
+                raise ReportNotReady(RunStatus(run.status))
+        return ReportOut(
+            report_id=row.id,
+            run_id=run_id,
+            version=row.version,
+            created_at=row.created_at,
+            markdown=row.markdown,
+            report=ReportDoc.model_validate(row.doc_json),
+        )
+
+    async def ensure_owned(self, owner_id: str, run_id: UUID) -> None:
+        async with self._sm() as s:
+            if await repo.get_owned_run(s, owner_id, run_id) is None:
+                raise NotFound(str(run_id))
+
+    async def poll_events(
+        self, run_id: UUID, after: int, limit: int
+    ) -> tuple[list[EventOut], bool]:
+        """Events after `after` and whether the run is terminal (for the SSE stream; the caller
+        checked ownership). The status is read *before* the events: a run's terminal status
+        commits together with its final events, so terminal=True means the batch includes
+        everything up to the end (unless it was cut at `limit`). A run that disappeared counts
+        as terminal."""
+        async with self._sm() as s:
+            status = (
+                await s.execute(select(Run.status).where(Run.id == run_id))
+            ).scalar_one_or_none()
+            rows = await repo.list_events(s, run_id, after, limit)
+        terminal = status is None or RunStatus(status).is_terminal
+        return [_event_out(e) for e in rows], terminal

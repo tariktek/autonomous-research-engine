@@ -51,6 +51,7 @@ from app.schemas.evidence import (
     TaskResearchResult,
 )
 from app.schemas.plan import SubTask
+from app.textsafe import strip_unsafe
 from app.tools.ports import Extractor, Fetcher, SearchAdapter, ToolBlocked, ToolError
 from app.tools.urls import is_valid_http_url, normalize_url, text_hash
 
@@ -137,6 +138,7 @@ class ResearchContext:
     deps: ResearchDeps
     guard: ToolGuard
     source_preferences: Sequence[str] = field(default_factory=tuple)
+    round: int = 0  # research round the results are saved under (RunState.round)
 
     async def before_tool_call(self, task_key: str | None = None) -> ToolGate:
         """Lease/cancel → time limit → reserve one tool call. Returns whether to proceed."""
@@ -326,7 +328,7 @@ class _TaskRun:
         return record
 
     async def _store_snippet_or_unreachable(self, hit: SearchHit, code: str) -> FetchOutcome:
-        snippet = " ".join(hit.snippet.split())[:MAX_PASSAGE_CHARS]
+        snippet = " ".join(strip_unsafe(hit.snippet).split())[:MAX_PASSAGE_CHARS]
         if not snippet:
             await self._store_failed(hit, SourceStatus.UNREACHABLE, code)
             return "unreachable"
@@ -410,6 +412,7 @@ def _crashed(run: _TaskRun) -> AgentResult[TaskResearchResult]:
     ]
     output = TaskResearchResult(
         task_key=run.task.id,
+        round=run.ctx.round,
         status="FAILED",
         queries=[],
         source_ids=run.source_ids,
@@ -472,6 +475,7 @@ async def _research(run: _TaskRun) -> AgentResult[TaskResearchResult]:
     queries = list(task.search_queries[: ok + failed])
     output = TaskResearchResult(
         task_key=task.id,
+        round=ctx.round,
         status=status,
         queries=queries,
         source_ids=run.source_ids,

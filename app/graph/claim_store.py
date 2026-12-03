@@ -25,7 +25,13 @@ from app.schemas.report import ReportDoc, ReportRecord
 
 
 class ClaimStorePort(Protocol):
-    async def add_claims(self, run_id: UUID, claims: list[ClaimIn]) -> list[ClaimRecord]: ...
+    async def add_claims(
+        self, run_id: UUID, claims: list[ClaimIn], *, supersede_before_round: int | None = None
+    ) -> list[ClaimRecord]:
+        """Store all claims or none. With `supersede_before_round`, claims of the same task
+        keys from earlier rounds are marked superseded in the same transaction, so a round that
+        stops before storing anything never loses the earlier verified claims (L1)."""
+        ...
 
     async def supersede_claims(self, run_id: UUID, task_keys: list[str], before_round: int) -> int:
         """Mark claims of `task_keys` with round < before_round as superseded; returns count."""
@@ -55,7 +61,9 @@ class InMemoryClaimStore:
         if run_id in self.lost:
             raise LeaseLost(str(run_id))
 
-    async def add_claims(self, run_id: UUID, claims: list[ClaimIn]) -> list[ClaimRecord]:
+    async def add_claims(
+        self, run_id: UUID, claims: list[ClaimIn], *, supersede_before_round: int | None = None
+    ) -> list[ClaimRecord]:
         self._fence(run_id)
         if self.evidence is not None:
             for c in claims:
@@ -68,6 +76,10 @@ class InMemoryClaimStore:
             ClaimRecord(**c.model_dump(), id=uuid.uuid4(), run_id=run_id, created_at=now)
             for c in claims
         ]
+        if supersede_before_round is not None:
+            await self.supersede_claims(
+                run_id, sorted({c.task_key for c in claims}), supersede_before_round
+            )
         self.claims.extend(records)
         return records
 

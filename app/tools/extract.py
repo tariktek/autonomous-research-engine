@@ -41,6 +41,7 @@ from app.schemas.evidence import (
     FetchResult,
     PassageIn,
 )
+from app.textsafe import strip_unsafe
 from app.tools.ports import ExtractionFailed, Extractor, ToolBlocked
 from app.tools.urls import safe_token, text_hash
 
@@ -274,7 +275,7 @@ def decode_bytes(body: bytes, *, sniff_meta: bool = False) -> str:
 
 
 def _collapse(text: str) -> str:
-    return _WS.sub(" ", text).strip()
+    return _WS.sub(" ", strip_unsafe(text)).strip()
 
 
 def _split_paragraphs(text: str) -> list[str]:

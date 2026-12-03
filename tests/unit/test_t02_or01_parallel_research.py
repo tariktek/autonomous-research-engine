@@ -88,5 +88,6 @@ async def test_t02_or01_task_events_emitted(make_state) -> None:
     completed = [p for _, t, p in store.events if t == "task_completed"]
     assert sorted(p["task_id"] for p in completed) == ["t1", "t2", "t3", "t4", "t5", "t6"]
     assert all(p["status"] == "DONE" and p["evidence"] > 0 for p in completed)
-    assert set(completed[0]) == {"task_id", "status", "sources", "evidence", "note"}
+    assert set(completed[0]) == {"task_id", "round", "status", "sources", "evidence", "note"}
+    assert all(p["round"] == 0 for p in completed)
     assert store.event_types(final.run_id).count("task_started") == 6

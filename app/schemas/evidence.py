@@ -11,9 +11,10 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.common import ErrorInfo, Usage
+from app.textsafe import strip_unsafe_opt
 
 MAX_PASSAGE_CHARS = 2000
 
@@ -124,6 +125,12 @@ class SourceIn(BaseModel):
     extraction_method: ExtractionMethod | None = None
     error_code: str | None = None  # why UNREACHABLE / BLOCKED
 
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, value: object) -> object:
+        """Search/page titles lose control and format characters (SEC-02)."""
+        return strip_unsafe_opt(value) if isinstance(value, str) else value
+
 
 class SourceRecord(SourceIn):
     id: UUID
@@ -149,8 +156,9 @@ class EvidenceRecord(BaseModel):
 
 
 class TaskResearchResult(BaseModel):
-    """Outcome of researching one sub-task; stored in tasks.result_json so a resumed
-    researcher node does not redo finished tasks (OR-02)."""
+    """Outcome of researching one sub-task in one research round; stored per
+    (task_key, round) in the task_results table so a resumed researcher node does not redo
+    finished tasks (OR-02)."""
 
     task_key: str
     round: int = Field(default=0, ge=0)  # research round that produced it (see RunState.round)

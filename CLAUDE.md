@@ -85,15 +85,23 @@ docker compose up -d --build                       # db + migrate + api (:8000) 
 .venv/Scripts/are run "konu"                       # CLI ile run başlat ve olayları izle
 ```
 
-## Kod haritası (Sprint 1 sonrası)
+## Kod haritası (Sprint 3 sonrası)
 
-- `app/graph/builder.py`: graph kurulumu + `_guarded` sarmalayıcı (lease/cancel/bütçe kontrolü → node → atomik commit). Yeni node buraya eklenir.
-- `app/graph/supervisor.py`: status → node yönlendirmesi ve bütçe kuralı (deterministik).
-- `app/graph/store.py`: `RunStorePort` + testler için `InMemoryRunStore`. `app/services/run_store.py`: Postgres karşılığı (lease owner ile korunan yazma).
-- `worker/main.py`: claim döngüsü, lease yenileme, checkpoint'ten resume. `store_factory` testlerde çökme simülasyonu için var.
-- `app/llm/`: `LLMAdapter` arayüzü, `FakeProvider` (purpose bazlı script), `AnthropicProvider` (`beta.messages.parse` + server-side fallback).
-- `app/agents/structured.py`: şema/domain doğrulamalı LLM çağrısı + geri bildirimli sınırlı tekrar. Yeni ajanlar bunu kullanır.
-- Researcher/Verifier/Writer şu an `builder.py` içinde stub; run'lar bu yüzden `PARTIAL` biter.
+- `app/graph/builder.py`: graph kurulumu + `_guarded` sarmalayıcı (lease/cancel/bütçe kontrolü → node → atomik commit) ve bütçe yönlendirmesi (limit + kanıt → rapor). Yeni node buraya eklenir.
+- `app/graph/supervisor.py`: status → node yönlendirmesi; `budget_stop_reason(state, node=)` (tool limiti yalnız researcher'ı durdurur).
+- `app/graph/deps.py`: `GraphDeps` (llm, store, research, evidence, claims, reports, analysis) + `AnalysisConfig`.
+- `app/graph/store.py`: `RunStorePort` + `InMemoryRunStore`. `app/services/run_store.py`: Postgres karşılığı (lease owner ile korunan yazma).
+- `app/graph/evidence_store.py` / `claim_store.py`: port + in-memory referans; `app/services/evidence_store.py` / `claim_store.py`: Postgres (lease fence + advisory lock). Görev sonuçları `task_results` tablosunda (task_key, round) bazında.
+- `app/graph/research_node.py`: bounded concurrency, tur bazlı yeniden araştırma (`research_targets`). Tool limiti + kanıt → VERIFYING, süre limiti + kanıt → WRITING, kanıt yok → PARTIAL.
+- `app/graph/verify_node.py` → `app/agents/claims.py` (claim çıkarma) + `verifier.py` (hüküm + pasaj bağı); ek tur kararını kod verir.
+- `app/graph/write_node.py` → `app/agents/writer.py` (yalnız C# handle'ları; `check_writer_output` atıf kapısı) + `report_builder.py` (8 bölüm, [S#] numaralama, kaynakça DB'den, Markdown escape). LLM yoksa/kapı geçmezse deterministik rapor.
+- `app/graph/llm_budget.py`: her LLM çağrısı öncesi token/maliyet rezervasyonu. `app/agents/untrusted.py`: nonce'lu UNTRUSTED çerçeve (SEC-02).
+- `app/agents/structured.py`: şema/domain doğrulamalı LLM çağrısı + geri bildirimli sınırlı tekrar + bütçe. Yeni ajanlar bunu kullanır.
+- `app/tools/`: search/fetch/extract portları, SSRF-güvenli fetch, ayrı süreçte extractor, fake'ler. Researcher LLM kullanmaz.
+- `app/llm/`: `LLMAdapter`, `FakeProvider` (purpose bazlı `register_default`), `AnthropicProvider`.
+- `app/api/`: runs, events (+ SSE `app/api/sse.py`, Last-Event-ID), evidence, claims, report (`?format=markdown`, hazır değilse 409).
+- `worker/main.py`: claim döngüsü, lease yenileme, checkpoint'ten resume; `_graph_deps` Pg store'ları bağlar. `store_factory`/`claim_factory` testlerde değiştirilebilir.
+- `app/cli.py`: `are run|status|cancel|watch|report|claims`.
 
 ## Çalışma şekli
 

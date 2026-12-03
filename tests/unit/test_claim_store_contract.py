@@ -124,6 +124,29 @@ async def check_supersede_older_rounds(
     assert len(every) == 3 and sum(c.superseded for c in every) == 1
 
 
+async def check_l1_add_claims_supersedes_in_same_transaction(
+    store: Any, evidence: EvidenceStorePort, run_id: UUID
+) -> None:
+    (e,) = await seed_evidence(evidence, run_id, 1)
+    await store.add_claims(
+        run_id,
+        [
+            make_claim(e, task="t1", rnd=0),
+            make_claim(e, task="t2", rnd=0),
+            make_claim(e, task="t3", rnd=0),
+        ],
+    )
+    await store.add_claims(run_id, [make_claim(e, task="t1", rnd=1)], supersede_before_round=1)
+    visible = await store.list_claims(run_id)
+    assert sorted((c.task_key, c.round) for c in visible) == [("t1", 1), ("t2", 0), ("t3", 0)]
+    # A rejected batch supersedes nothing (all-or-nothing, Sprint 3 security review L1).
+    with pytest.raises(ValueError):
+        await store.add_claims(
+            run_id, [make_claim(uuid.uuid4(), task="t3", rnd=1)], supersede_before_round=1
+        )
+    assert ("t3", 0) in {(c.task_key, c.round) for c in await store.list_claims(run_id)}
+
+
 async def check_fr04_report_versions(store: Any, evidence: EvidenceStorePort, run_id: UUID) -> None:
     assert await store.latest_report(run_id) is None
     r1 = await store.save_report(run_id, "# v1", make_doc(run_id, "one"))
@@ -138,6 +161,7 @@ CHECKS: list[Check] = [
     check_ev04_claims_roundtrip_in_order,
     check_ev04_link_to_foreign_evidence_rejected,
     check_supersede_older_rounds,
+    check_l1_add_claims_supersedes_in_same_transaction,
     check_fr04_report_versions,
 ]
 

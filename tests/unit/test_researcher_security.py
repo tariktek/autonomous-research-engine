@@ -224,7 +224,9 @@ async def test_or04_crashed_task_keeps_its_tool_calls_in_usage_and_budget(make_s
     # t2 only got the 3 calls the crashed task left in the shared budget.
     assert results["t2"].usage.tool_calls == 3
     assert len(search.calls) + len(fetcher.calls) == 5 == final.usage.tool_calls
-    assert final.status == RunStatus.PARTIAL
+    assert (
+        final.status == RunStatus.VERIFYING
+    )  # tool limit with evidence → verify, then partial report (OR-04)
     assert final.partial_reason == "tool call limit reached (5)"
 
 
